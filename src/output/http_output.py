@@ -40,8 +40,6 @@
 
 import logging
 import threading
-from datetime import datetime
-from typing import Optional
 
 from ..decoders.models import SondeTelemetry
 
@@ -161,6 +159,14 @@ class HttpOutput:
                 data['humidity'] = round(env.humidity,    1)
             if env.pressure is not None:
                 data['pressure'] = round(env.pressure,    2)
+
+        # Satellites (2.0.18.010: was missing, MQTT output always had it)
+        if telemetry.satellites is not None:
+            try:
+                if int(telemetry.satellites) > 0:
+                    data['sats'] = int(telemetry.satellites)
+            except (TypeError, ValueError):
+                pass
 
         # Battery
         if telemetry.battery is not None:

@@ -53,13 +53,12 @@ import json
 import logging
 import threading
 import time
-import random
-from datetime import datetime, timezone
-from email.utils import formatdate
 from typing import Dict, Optional
 
 from .. import __software_name__, __version__
+from ..host_os import PLATFORM_NAME
 from ..decoders.models import SondeTelemetry
+from .sondehub_queue import SondeHubQueueOutput as _Queue
 
 
 class SondeHubOutput:
@@ -81,7 +80,8 @@ class SondeHubOutput:
 
         # Always use internal application identity/version for uploads.
         self.software_name = __software_name__
-        self.software_version = __version__
+        # Windows build: same software_name, platform in the version (2.0.17.006-win)
+        self.software_version = __version__ + ('-win' if PLATFORM_NAME == 'windows' else '')
 
         station_cfg = config.get('station', {})
         self.uploader_callsign = (
@@ -99,8 +99,6 @@ class SondeHubOutput:
         self.station_alt = sh_cfg.get('uploader_alt', station_cfg.get('alt'))
 
         self._last_upload_t: Dict[str, float] = {}
-        self._last_subtype_by_serial: Dict[str, str] = {}
-        self._last_sats_by_serial: Dict[str, int] = {}
         self._lock = threading.Lock()
         self._last_listener_upload_t = 0.0  # Will force upload on first telemetry
         self._session = None
@@ -174,19 +172,6 @@ class SondeHubOutput:
             except Exception:
                 pass
 
-    def _retry_delay_s(self, retries: int, resp_headers: Optional[dict] = None) -> float:
-        """Compute retry delay with Retry-After support and jittered backoff."""
-        if resp_headers:
-            retry_after = resp_headers.get('Retry-After')
-            if retry_after:
-                try:
-                    return max(0.25, float(retry_after))
-                except (TypeError, ValueError):
-                    pass
-
-        base = min(5.0, 0.5 * (2 ** max(0, retries - 1)))
-        return base + random.uniform(0.0, 0.25)
-
     def get_status(self) -> dict:
         """Return SondeHub upload status for health endpoints."""
         if not self.enabled:
@@ -201,342 +186,26 @@ class SondeHubOutput:
             'callsign': self.uploader_callsign,
         }
 
-    def _utc_iso(self, dt: Optional[datetime]) -> str:
-        if dt is None:
-            dt = datetime.now(timezone.utc)
-        elif dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        else:
-            dt = dt.astimezone(timezone.utc)
-        return dt.isoformat(timespec='milliseconds').replace('+00:00', 'Z')
-
-    def _manufacturer_for(self, sonde_type: str) -> str:
-        st = (sonde_type or '').strip()
-        base = st.split('-', 1)[0].upper() if st else ''
-        mapping = {
-            'RS41': 'Vaisala',
-            'RS92': 'Vaisala',
-            'DFM': 'Graw',
-            'M10': 'Meteomodem',
-            'M20': 'Meteomodem',
-            'IMET': 'Intermet Systems',
-            'LMS6': 'Lockheed Martin',
-            'MRZ': 'Meteo-Radiy',
-        }
-        return mapping.get(base, 'Unknown')
-
-    def _effective_type(self, telemetry: SondeTelemetry) -> str:
-        """Return normalized base sonde type (e.g. RS41 from RS41-SGP)."""
-        sonde_type = (telemetry.sonde_type or '').strip() or 'Unknown'
-        subtype = (telemetry.subtype or '').strip()
-
-        if '-' in sonde_type:
-            return sonde_type.split('-', 1)[0].upper()
-        if '-' in subtype:
-            return subtype.split('-', 1)[0].upper()
-        return sonde_type
-
-    def _effective_subtype(self, telemetry: SondeTelemetry, serial: str) -> str:
-        """Return best subtype for SondeHub, with per-serial continuity — but
-        only for sonde types where radiosonde_auto_rx's own uploader
-        (sondehub.py reformat_data) would upload a subtype at all.
-
-        Previously this passed through whatever a decoder put in
-        telemetry.subtype for ANY sonde type. A SondeHub maintainer flagged
-        that e.g. the M20 decoder emits a 'subtype' field that isn't
-        meaningful for uploads and can cause weird tracker behaviour — auto_rx
-        never uploads a subtype for M10/M20 at all. Mirror auto_rx's per-type
-        policy (same fix already applied in sondehub_queue.py) instead of a
-        blanket "if present, upload it" rule.
-        """
-        raw_subtype = (telemetry.subtype or '').strip()
-        sonde_type = (telemetry.sonde_type or '').strip()
-        base = self._effective_type(telemetry).upper()
-
-        if base not in ('RS41', 'RS92', 'DFM', 'LMS6', 'MRZ', 'WXR301'):
-            # auto_rx never uploads a subtype for these types (e.g. M10/M20) —
-            # omit it rather than passing through whatever the decoder produced.
-            return ''
-
-        if base == 'WXR301':
-            # auto_rx only sets a subtype for the PN9 variant, nothing else.
-            with self._lock:
-                if raw_subtype == 'WXR_PN9':
-                    self._last_subtype_by_serial[serial] = 'WxR-301D-5k'
-                    return 'WxR-301D-5k'
-                return self._last_subtype_by_serial.get(serial, '')
-
-        subtype = raw_subtype
-
-        # If decoder only provides RS41-SGP as type, map it into subtype too.
-        if not subtype and '-' in sonde_type:
-            subtype = sonde_type
-
-        # Heuristic for RS41 where decoder doesn't emit subtype on every line.
-        # V-prefixed serials are commonly RS41-SGP.
-        if not subtype and base == 'RS41' and serial.upper().startswith('V'):
-            subtype = 'RS41-SGP'
-
-        # Some decoders only emit base type for RS41; still provide subtype for consistency.
-        if not subtype and base == 'RS41':
-            subtype = 'RS41'
-
-        with self._lock:
-            if subtype:
-                self._last_subtype_by_serial[serial] = subtype
-                return subtype
-            return self._last_subtype_by_serial.get(serial, '')
-
-    def _normalize_sats(self, value) -> Optional[int]:
-        """Normalize a satellite count candidate into a non-negative int."""
-        if value is None:
-            return None
-        try:
-            sats_i = int(value)
-        except (TypeError, ValueError):
-            return None
-        return sats_i if sats_i >= 0 else None
-
-    def _effective_sats(self, telemetry: SondeTelemetry, serial: str) -> Optional[int]:
-        """Return sats with per-serial continuity when current frame omits it."""
-        candidate_values = [
-            getattr(telemetry, 'satellites', None),
-            getattr(telemetry, 'sats', None),
-        ]
-
-        try:
-            candidate_values.append(telemetry.to_dict().get('sats'))
-        except Exception:
-            pass
-
-        for candidate in candidate_values:
-            sats_i = self._normalize_sats(candidate)
-            if sats_i is not None:
-                with self._lock:
-                    self._last_sats_by_serial[serial] = sats_i
-                return sats_i
-
-        with self._lock:
-            return self._last_sats_by_serial.get(serial)
-
-    def _uploader_position(self) -> Optional[list]:
-        """Return uploader position as [lat, lon, alt] for SondeHub."""
-        if self.station_lat is None or self.station_lon is None:
-            return None
-
-        alt = float(self.station_alt) if self.station_alt is not None else 0.0
-        return [
-            round(float(self.station_lat), 6),
-            round(float(self.station_lon), 6),
-            round(alt, 1),
-        ]
-
-    def _is_valid_serial(self, serial: str, sonde_type: str) -> bool:
-        """
-        Validate sonde serial format according to SondeHub requirements.
-        
-        RS41/RS92: Must start with A-Z followed by 7-8 digits (e.g., V1220530, S12345678)
-        DFM: Must start with 'D' followed by 8 digits (e.g., D12345678)
-        M10/M20: Must start with 'M' followed by 8-10 characters
-        iMet: Must start with 'iMet' or 'IMET'
-        LMS6: Starts with 'LMS'
-        MRZ: Starts with 'MRZ'
-        
-        Returns False for partial/malformed serials like '-+', 'UNKNOWN', etc.
-        """
-        import re
-        
-        if not serial or serial == 'UNKNOWN':
-            return False
-        
-        serial = serial.strip()
-        sonde_type_upper = sonde_type.upper().split('-')[0]  # Strip subtype like RS41-SGP → RS41
-        
-        # RS41/RS92: [A-Z][0-9]{7,8} (8 or 9 chars total, e.g., V1220530 or S12345678)
-        if sonde_type_upper in ('RS41', 'RS92'):
-            return bool(re.match(r'^[A-Z][0-9]{7,8}$', serial))
-        
-        # DFM: Accept either D[0-9]{8} (with prefix) or [0-9]{8} (JSON format without prefix)
-        # Examples: "D21062636" or "21062636"
-        elif sonde_type_upper == 'DFM':
-            return bool(re.match(r'^(D)?[0-9]{8}$', serial))
-        
-        # M10/M20: M[0-9A-Z]{8,10}
-        elif sonde_type_upper in ('M10', 'M20'):
-            return bool(re.match(r'^M[0-9A-Z]{8,10}$', serial, re.IGNORECASE))
-        
-        # iMet: Starts with iMet or IMET
-        elif sonde_type_upper == 'IMET':
-            return serial.upper().startswith('IMET') and len(serial) >= 4
-        
-        # LMS6: Starts with LMS
-        elif sonde_type_upper == 'LMS6':
-            return serial.upper().startswith('LMS') and len(serial) >= 4
-        
-        # MRZ: Starts with MRZ
-        elif sonde_type_upper == 'MRZ':
-            return serial.upper().startswith('MRZ') and len(serial) >= 4
-        
-        # Unknown type: reject if it contains common malformed patterns
-        # Reject serials with only special characters, spaces, or very short
-        if len(serial) < 3:
-            return False
-        if re.match(r'^[-+\s]+$', serial):
-            return False
-        
-        # Allow other types with alphanumeric serials
-        return bool(re.match(r'^[A-Z0-9][A-Z0-9\-]{2,}$', serial, re.IGNORECASE))
+    # Payload rules are shared with the queued uploader (sondehub_queue.py),
+    # so both modes upload the same fields (incl. Graw PS-15).
+    _retry_delay_s = _Queue._retry_delay_s
+    _utc_iso = _Queue._utc_iso
+    _manufacturer_for = _Queue._manufacturer_for
+    _is_ps15 = staticmethod(_Queue._is_ps15)
+    _effective_type = _Queue._effective_type
+    _effective_subtype = _Queue._effective_subtype
+    _normalize_sats = _Queue._normalize_sats
+    _effective_sats = _Queue._effective_sats
+    _uploader_position = _Queue._uploader_position
+    _is_valid_serial = _Queue._is_valid_serial
+    _headers = _Queue._headers
 
     def _build_payload(self, telemetry: SondeTelemetry) -> Optional[dict]:
-        if not telemetry.position:
-            self.logger.debug(f"[SONDEHUB] No position data for {telemetry.serial}, skipping payload")
+        # Frame 0 / None = incomplete decode: never uploaded in direct mode.
+        if not telemetry.frame_number:
+            self.logger.debug(f"[SONDEHUB] No frame number for {telemetry.serial}, skipping upload")
             return None
-
-        serial = (telemetry.serial or '').strip()
-        if not serial or serial == 'UNKNOWN':
-            self.logger.debug(f"[SONDEHUB] Invalid serial {serial}, skipping payload")
-            return None
-        
-        # Filter out invalid frame numbers (0 or None = incomplete decode)
-        if not telemetry.frame_number or telemetry.frame_number == 0:
-            self.logger.warning(
-                f"[SONDEHUB] Invalid frame_number={telemetry.frame_number} for {serial}, "
-                f"skipping upload (frame not successfully decoded)"
-            )
-            return None
-
-        sonde_type = self._effective_type(telemetry)
-        
-        # Validate serial format before building payload
-        if not self._is_valid_serial(serial, sonde_type):
-            self.logger.warning(
-                f"[SONDEHUB] Invalid serial format: '{serial}' for {sonde_type}. "
-                f"Skipping upload (likely partial/corrupted decode). "
-                f"Valid formats: RS41=[A-Z][0-9]{{7-8}}, DFM=D[0-9]{{8}}"
-            )
-            return None
-        
-        subtype = self._effective_subtype(telemetry, serial)
-        sats = self._effective_sats(telemetry, serial)
-
-        self.logger.info(
-            f"[SONDEHUB] Build payload serial={serial} "
-            f"raw_sats={getattr(telemetry, 'satellites', None)} resolved_sats={sats}"
-        )
-
-        # SondeHub guidance: avoid uploading DFM frames before serial is known.
-        if sonde_type.upper().startswith('DFM') and serial in ('UNKNOWN', ''):
-            self.logger.debug(f"[SONDEHUB] Skipping DFM frame without known serial")
-            return None
-        
-        self.logger.debug(f"[SONDEHUB] Building payload for {serial} ({sonde_type})")
-
-        payload = {
-            'software_name': self.software_name,
-            'software_version': self.software_version,
-            'uploader_callsign': self.uploader_callsign,
-            'time_received': self._utc_iso(datetime.now(timezone.utc)),
-            'manufacturer': self._manufacturer_for(sonde_type),
-            'type': sonde_type,
-            'serial': serial,
-            'frame': int(telemetry.frame_number or 0),
-            'datetime': self._utc_iso(telemetry.position.datetime),
-            'lat': round(float(telemetry.position.latitude), 6),
-            'lon': round(float(telemetry.position.longitude), 6),
-            'alt': round(float(telemetry.position.altitude), 1),
-        }
-
-        if subtype:
-            payload['subtype'] = subtype
-
-        if sats is not None:
-            payload['sats'] = sats
-
-        if telemetry.frequency:
-            payload['frequency'] = round(float(telemetry.frequency) / 1e6, 3)
-
-        # CRITICAL: decoders use sentinel values to mean "no data" (e.g. -9999.0
-        # for velocity/heading, -273.0 for temp, -1.0 for humidity/pressure/batt —
-        # see DECODER_OPTIONAL_FIELDS defaults in the reference auto_rx decoder).
-        # auto_rx's own uploader explicitly checks against these sentinels before
-        # including a field; we previously only checked "is not None" (or nothing
-        # at all for heading), which lets literal sentinel garbage through as if
-        # it were a real reading.
-        if telemetry.velocity:
-            vel_h = telemetry.velocity.horizontal_speed
-            vel_v = telemetry.velocity.vertical_speed
-            heading = telemetry.velocity.heading
-            if vel_h is not None and vel_h > -9999.0:
-                payload['vel_h'] = round(float(vel_h), 2)
-            if vel_v is not None and vel_v > -9999.0:
-                payload['vel_v'] = round(float(vel_v), 2)
-            if heading is not None and heading > -9999.0:
-                payload['heading'] = round(float(heading), 1)
-
-        if telemetry.environment:
-            temp = telemetry.environment.temperature
-            humidity = telemetry.environment.humidity
-            pressure = telemetry.environment.pressure
-            if temp is not None and temp > -273.0:
-                payload['temp'] = round(float(temp), 1)
-            if humidity is not None and humidity >= 0.0:
-                payload['humidity'] = round(float(humidity), 1)
-            if pressure is not None and pressure >= 0.0:
-                payload['pressure'] = round(float(pressure), 2)
-            self.logger.debug(
-                f"[SONDEHUB-PTU] {serial}: Added environment to payload: "
-                f"temp={payload.get('temp')}, hum={payload.get('humidity')}, pres={payload.get('pressure')}"
-            )
-        else:
-            self.logger.debug(f"[SONDEHUB-PTU] {serial}: No environment data in telemetry object")
-
-        if telemetry.battery is not None and telemetry.battery >= 0.0:
-            payload['batt'] = round(float(telemetry.battery), 2)
-
-        # RS41-specific fields
-        if telemetry.burst_timer is not None:
-            payload['burst_timer'] = int(telemetry.burst_timer)
-        if telemetry.rs41_mainboard is not None:
-            payload['rs41_mainboard'] = str(telemetry.rs41_mainboard)
-        if telemetry.rs41_mainboard_fw is not None:
-            # SondeHub expects rs41_mainboard_fw as a STRING, not an int.
-            payload['rs41_mainboard_fw'] = str(telemetry.rs41_mainboard_fw)
-        if telemetry.ref_datetime is not None:
-            payload['ref_datetime'] = str(telemetry.ref_datetime)
-        if telemetry.ref_position is not None:
-            payload['ref_position'] = str(telemetry.ref_position)
-        if telemetry.tx_frequency is not None:
-            # tx_frequency is stored in kHz (field-observed: 405700.0 = the
-            # nominal 405.7 MHz channel). Convert kHz→MHz so it's submitted as
-            # 405.7. (Dividing by 1e6 as if it were Hz gave a wrong 0.406.)
-            payload['tx_frequency'] = round(float(telemetry.tx_frequency) / 1e3, 3)
-
-        # SNR and RSSI removed per user request - not needed for SondeHub
-
-        uploader_position = self._uploader_position()
-        if uploader_position is not None:
-            payload['uploader_position'] = uploader_position
-        if self.station_alt is not None:
-            payload['uploader_alt'] = float(self.station_alt)
-        if self.uploader_antenna:
-            payload['uploader_antenna'] = self.uploader_antenna
-
-        self.logger.debug(
-            f"[SONDEHUB] Payload built: serial={payload.get('serial')}, "
-            f"temp={payload.get('temp', 'N/A')}, "
-            f"lat={payload.get('lat')}, lon={payload.get('lon')}"
-        )
-        return payload
-
-    def _headers(self, with_gzip: bool = False) -> dict:
-        headers = {
-            'User-Agent': f"{self.software_name}-{self.software_version}",
-            'Date': formatdate(timeval=None, localtime=False, usegmt=True),
-            'Content-Type': 'application/json',
-        }
-        if with_gzip:
-            headers['Content-Encoding'] = 'gzip'
-        return headers
+        return _Queue._build_payload(self, telemetry, strict=True)
 
     def _upload_listener_metadata(self):
         """Optionally register listener metadata so station can show on map."""

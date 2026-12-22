@@ -15,7 +15,6 @@ station:
   lon: 0.000                   # Station longitude (decimal degrees, E positive)
   alt: 0                       # Station altitude (metres ASL)
   upload_position: true       # Upload your listener position to networks
-  gateway_symbol: '/r'        # APRS symbol (table/symbol, e.g. '/r' = receiver, 'R0' = gateway)
   # Gateway status information (for MQTT gateway status messages)
   receiver: 'RTL-SDR v3'      # Receiver hardware description
   antenna: 'QFH'              # Antenna type
@@ -24,7 +23,7 @@ station:
 # Anonymous installation counter — lets the OpenWXSDR project count how many
 # independent installations are active worldwide. Sends ONLY a random install
 # ID (generated once, stored in ./data/.install_id), the OpenWXSDR version,
-# and the configured SDR type (rtlsdr/ka9q/airspy/flux242) — once every
+# and the configured SDR type (rtlsdr/ka9q/airspy) — once every
 # `interval_hours`. Never sends callsign, station location, MQTT/SondeHub
 # credentials, or any other station-identifying data. Set enabled: false to
 # opt out completely.
@@ -32,61 +31,59 @@ telemetry:
   enabled: true
   interval_hours: 24
 
+# ============================================================
 # SDR Configuration
+# ============================================================
 sdr:
-  # Type: 'rtlsdr', 'ka9q', 'flux242', or 'airspy'
-  type: 'ka9q'
+  # Type: 'rtlsdr' (recommended), 'airspy' or 'ka9q'
+  type: 'rtlsdr'
 
   # Set to true after running install.sh and selecting Airspy support
   airspy_support: false
 
-  # RTL-SDR specific settings
+  # RTL-SDR: one owxrx receiver per dongle decodes EVERY sonde in its
+  # 2.4 MHz window in parallel (RS41, RS92, DFM-06/09/17, M10, M20).
+  # Each dongle covers center_freq +-1.08 MHz. Use several dongles with
+  # different center_freq values to cover more of the 400-406 MHz band, or
+  # let one dongle sweep the whole band (detection.band_sweep below).
+  # Give each dongle a unique serial (rtl_eeprom -s NESDR001); with a
+  # single dongle the serial may be left empty.
   rtlsdr:
-    # List of RTL-SDR devices (up to 4)
-    # Each device needs a unique serial number (set with rtl_eeprom -s)
-    # First device is used for scanning and manual frequency entry
-    # Additional devices are used for concurrent decoding
+    # Overload protection: seconds between signal checks (0 = off). A sonde
+    # close to the antenna (launch site) clips the dongle; the gain then steps
+    # down and returns to the setting below once the signal has gone.
+    gain_check_interval: 60
     devices:
-      - serial: "RTLSDR01"     # First RTL-SDR - used for spectrum scanning
-        center_freq: 404600000  # 403.6 MHz center frequency (covers 402.4-404.8 MHz range)
-        sample_rate: 2400000    # 2.4 MHz for spectrum analyzer
-        gain: 40                # Auto gain = 0, or specific value (0-50)
-        ppm_error: 0            # Frequency correction in PPM
-        # Decoder mode: 'legacy' or 'channelizer'
-        # - legacy: rtl_fm + rs1729 decoders (current stable, 1 sonde per device)
-        # - channelizer: iq_dec multi-channel (experimental, up to 4 sondes per device)
-        decoder_mode: 'legacy'
-        # Channelizer settings (only used if decoder_mode = 'channelizer')
-        max_channels: 4         # Max simultaneous sondes (1-4 for RTL-SDR with 2.4 MHz)
-        channel_bandwidth: 12000  # Channel bandwidth in Hz (12 kHz typical for radiosondes)
-        detection_threshold: 4  # Signal detection threshold in dB
-      - serial: "RTLSDR02"    # Second RTL-SDR - used for decoding
-        center_freq: 401600000
-        sample_rate: 2400000
-        gain: 40
-        ppm_error: 0
-        decoder_mode: 'legacy'
-        max_channels: 4
-        channel_bandwidth: 12000
-        detection_threshold: 4
-      - serial: "RTLSDR03"    # Third RTL-SDR - used for decoding
-        center_freq: 402600000
-        sample_rate: 2400000
-        gain: 40
-        ppm_error: 0
-        decoder_mode: 'legacy'
-        max_channels: 4
-        channel_bandwidth: 12000
-        detection_threshold: 4
-      - serial: "RTLSDR04"     # Fourth RTL-SDR - used for decoding
-        center_freq: 403600000
-        sample_rate: 2400000
-        gain: 40
-        ppm_error: 0
-        decoder_mode: 'legacy'
-        max_channels: 4
-        channel_bandwidth: 12000
-        detection_threshold: 4
+      - serial: "NESDR001"
+        center_freq: 403500000  # Hz, middle of the window (here 402.42-404.58 MHz)
+        gain: 0                 # 0 = auto (AGC), or tuner gain in dB (e.g. 40)
+        ppm_error: 0            # frequency correction in ppm
+        # band_sweep: false     # overrides detection.band_sweep.enabled for this dongle
+      # - serial: "NESDR002"
+      #   center_freq: 405300000
+      #   gain: 0
+      #   ppm_error: 0
+
+  # [owxrx RTL-SDR / Airspy] SNR calibration (2.0.16.026). The SNR is the
+  # sonde's spectral peak above the noise floor. owxrx learns that floor per
+  # SDR, sweep segment and tuner gain (kept in data/snr_calibration.json and
+  # restored at every start), so the SNR of one sonde no longer jumps from
+  # one band sweep visit to the next. Offsets correct an SDR that reads
+  # higher or lower than the others; with several SDRs auto_offset learns
+  # that difference from sondes both decode at the same time.
+  snr_calibration:
+    enabled: true            # false = SNR exactly as before 2.0.16.026
+    learn_floor: true        # false = live floor of every spectrum (no table)
+    smoothing: 0.35          # peak averaging within a visit, 0.05-1 (1 = none)
+    offset_db: 0.0           # added for every SDR
+    auto_offset: true        # several SDRs: align them to the reference SDR
+    reference: ''            # serial of the reference SDR ('' = the first one)
+    min_pairs: 20            # simultaneous frames before auto_offset applies
+    max_auto_db: 20.0        # limit of a learned offset
+    # devices:               # per SDR serial (or snr_offset_db / snr_segment_offsets
+    #   "NESDR001":          # in the device entry above)
+    #     offset_db: 0.0
+    #     segments: {400.755: 0.0, 402.255: 0.0, 403.755: 0.0, 405.255: 0.0}
 
   # KA9Q Radio settings (optional - requires supported SDR)
   ka9q:
@@ -97,9 +94,7 @@ sdr:
     # Dynamic channel management (requires tune binary from ka9q-radio)
     enable_dynamic_channels: true     # Enable dynamic channel creation/deletion
     radio_hostname: 'sonde.local'      # KA9Q radio hostname for control commands
-    pcm_hostname: 'sonde-pcm.local'    # PCM multicast hostname (typically radio_hostname + '-pcm')
     max_channels: 6                   # Maximum concurrent decode channels (1-10)
-    channel_sample_rate: 48000         # Sample rate per channel in Hz
     channel_bandwidth: 40000           # Channel bandwidth in Hz (40 kHz recommended for radiosondes)
 
     # Scanning mode (requires enable_dynamic_channels: true)
@@ -109,52 +104,52 @@ sdr:
     scan_frequency_max: 406000000      # End of scan range in Hz (406 MHz)
     detection_threshold: 5.0           # DFT detection threshold in dB
 
-  # Flux242 radiosonde receiver settings
-  # Uses receivemultisonde.sh from https://github.com/flux242/radiosonde
-  # Can decode 5-6 sondes simultaneously with single RTL-SDR!
-  flux242:
-    center_freq: 404605000  # Center frequency in Hz (tune to middle of your sonde band)
-    sample_rate: 2400000    # Sample rate (2.4 MHz recommended, covers ~2.4 MHz bandwidth)
-    gain: 40                # Tuner gain (0 = auto, or 0-50)
-    ppm_error: 0            # PPM frequency correction
-    threshold: 4            # Detection threshold in dB (4-5 recommended, lower = more sensitive)
-    udp_port: 5678          # UDP port for decoded JSON frames
-    power_port: 5676        # UDP port for power scanning data
-    debug_port: 5675        # UDP port for debug info
-    script_path: '/home/pi/radiosonde/scripts/receivemultisonde.sh'  # ABSOLUTE path to receivemultisonde.sh (update this!)
-
   # Airspy Mini / Airspy 2 settings
   # Requires Airspy support installed via install.sh (sdr.airspy_support: true)
   airspy:
     serial: ''              # Leave empty to use first detected Airspy device
     center_freq: 404000000  # Center frequency in Hz (e.g. 404.0 MHz)
     sample_rate: 10000000    # Sample rate in Hz: Airspy Mini = 3000000 or 6000000 / Airspy R2 = 2500000 or 10000000
-    decode_mode: 'legacy'     # 'legacy' = reliable airspy_rx -> sox -> decoder path, 'channelizer' = experimental Python multi-channel path
+    decode_mode: 'owxrx'      # 'owxrx' = every sonde in the window decoded in parallel (recommended), 'legacy' = one sonde at a time via airspy_rx -> sox -> rs1729
+    # owxrx: center 403000000 at 6 Msps covers 400.3-405.7 MHz, at 10 Msps the
+    # whole band; with detection.band_sweep enabled a 3/6 Msps Airspy Mini
+    # sweeps 400-406 MHz in two segments. CPU: about 1.5x an RTL-SDR per sonde.
+    # lna_gain: 14           # owxrx: optional per stage (LNA 0-14, mixer/VGA 0-15), default = gain
+    # mixer_gain: 12
+    # vga_gain: 10
+    # bias_tee: false
+    # band_sweep: false      # owxrx: overrides detection.band_sweep.enabled for the Airspy
+    gain_check_interval: 60   # owxrx overload protection: seconds between checks, 0 = off
     gain: 14                # LNA gain (0-14 max). Mixer and VGA are also set to this value (clamped to 0-15)
     scan_gain: 12           # Scan gain (0-14). Lower than decode gain helps avoid overload near local launches.
     scan_gain_fallback: 6   # Auto fallback scan gain when clipping is detected.
-    # Channelizer settings (only used if decode_mode = 'channelizer')
-    max_channels: 8         # Max simultaneous sondes (1-8 for Airspy Mini with 6 MHz)
-    channel_bandwidth: 12000  # Channel bandwidth in Hz (12 kHz typical for radiosondes)
-    detection_threshold: 4  # Signal detection threshold in dB
+    # Legacy mode scanner settings:
     scan_clip_trigger_pct: 0.2  # Trigger fallback scan if >= this % of IQ samples are near full-scale.
     # Ghost/birdie rejection during scan detection:
     scan_min_bw_hz: 2400        # Absolute minimum signal bandwidth (Hz); narrower peaks are never sondes.
     birdie_reject_snr_db: 12    # A STRONG-but-NARROW peak is a CW/spur birdie: reject if SNR >= this ...
     birdie_reject_bw_hz: 4500   # ... AND bandwidth < this. Real sondes at high SNR spread wider than a spike.
-    debug_iq_dump: false        # Diagnostic (channelizer): tee the exact decoder-input IQ to data/logs/ch_dump_<freq>.raw for offline rs41mod testing.
-    airspy_qi_order: false  # false = IQ interleaved, true = QI interleaved; only needed for channelizer/scanner experiments
+    airspy_qi_order: false  # false = IQ interleaved, true = QI interleaved; legacy scanner only
     legacy_snap_hz: 10000   # In legacy mode, snap auto-detected frequencies to this grid before tuning (10 kHz matches common RS41 channels)
     legacy_probe_offsets_hz: [0, 1000, -1000, 2000, -2000, 5000, -5000]  # Legacy startup retune probe around the snapped frequency; widen this for drift-prone sondes like DFM
     ppm_correction: 0       # Frequency correction in PPM
-    max_decoders: 4         # Used by channelizer mode; legacy mode forces a single active decoder for reliability
 
-# Virtual Receiver Configuration
-receivers:
-  max_concurrent: 1         # Max concurrent decoders per RTL-SDR device (1 recommended, 2 possible but may impact performance)
-  bandwidth: 12000          # Bandwidth per receiver (Hz)
-  scan_interval: 1          # Spectrum scan interval (seconds)
-  min_signal_strength: -20  # Minimum SNR in dB
+# ============================================================
+# Decoding (RTL-SDR / owxrx)
+# ============================================================
+# Sonde types, blacklist, priority frequency and fixed channels are taken
+# from the detection: section below (the web UI edits them there).
+decoding:
+  max_sondes: 6             # parallel channels per dongle (6 fits a Pi 4 with 2 dongles)
+  scan_threshold_db: 10     # a carrier must stand this far above the noise floor
+  idle_timeout_s: 120       # close a channel this long after its last good frame
+  threads: 0                # DSP threads per dongle, 0 = CPU cores / dongles
+  # owxrx_path: ''          # default: native/owxrx/build/owxrx, then $PATH
+
+# ============================================================
+# Settings below are shared by all backends, except where marked
+# [RTL-SDR] (owxrx: RTL-SDR and Airspy decode_mode owxrx) or Airspy legacy.
+# ============================================================
 
 # Radiosonde Detection
 detection:
@@ -162,121 +157,154 @@ detection:
   freq_ranges:
     - [400000000, 406000000]  # 400-406 MHz
 
-  # Frequency blacklist - exclude known birdies or undecodable signals (in MHz)
+  # [RTL-SDR / Airspy owxrx] Band sweep: one SDR covers band_min..band_max
+  # by stepping through segments (RTL-SDR 2.4 Msps: 4 segments around 400.75
+  # / 402.25 / 403.75 / 405.25 MHz, each taking the sondes within +-0.77 MHz
+  # of its middle). All sondes of the current segment decode in parallel. An empty
+  # segment is left after dwell_s, one with a new carrier gets probe_s for a
+  # first frame, one with a sonde decoding stays hold_s before the others
+  # get a look (0 = stay while the sonde is heard). A device entry may set
+  # band_sweep: true/false to override 'enabled' (e.g. sweep with one dongle
+  # of several).
+  #
+  # mode (2.0.18.005), only for an SDR that sweeps:
+  #   fixed    all segments in turn all the time (as before, the default;
+  #            enabled: true without a mode stays fixed)
+  #   dynamic  dynamic_focus_s on the SDR's own center_freq (like a fixed
+  #            SDR), then dynamic_sweep_s band sweep to find new sondes,
+  #            repeated (4 min / 1 min). A sonde the sweep finds outside the
+  #            center_freq window is visited in the focus phase too while it
+  #            is heard, as are manual / pinned frequencies.
+  #   ai       the first ai_learn_hours like 'fixed' while learning which
+  #            channels carry sondes (counted per sonde, not per frame;
+  #            older sondes fade with ai_half_life_days), then ai_focus_s on
+  #            up to ai_max_centers learned focus centres and ai_sweep_s band
+  #            sweep. The plan is recomputed every ai_replan_s (4x an hour)
+  #            and taken at the next phase change; learned channels open
+  #            3 dB below decoding.scan_threshold_db and are retried every
+  #            minute. Table: data/sweep_learning.json, view: /api/sweep_learning.
+  # A device entry may also set band_sweep: dynamic | ai | fixed (enables the
+  # sweep for that dongle with that mode). Needs owxrx 2.0.18.005+.
+  band_sweep:
+    enabled: false
+    mode: fixed               # fixed | dynamic | ai
+    dynamic_focus_s: 240
+    dynamic_sweep_s: 60
+    ai_learn_hours: 24
+    ai_focus_s: 600
+    ai_sweep_s: 300
+    ai_replan_s: 900
+    ai_max_centers: 2         # focus windows (RTL-SDR +-1.0 MHz each; 6 Msps Airspy: one)
+    ai_min_share: 0.15        # a 2nd window only for >= 15 % of the learned sondes
+    ai_min_sondes: 3
+    ai_half_life_days: 14
+    band_min_hz: 400000000
+    band_max_hz: 406000000
+    dwell_s: 2.5
+    probe_s: 8
+    hold_s: 60
+    # 2.0.18.006 (owxrx 2.0.18.006+, every mode): a sonde that decoded keeps
+    # its decoder state (RS41 calibration, DFM/M10), serial and carrier
+    # offset this long after its last frame while the sweep is elsewhere,
+    # and is reopened on its corrected frequency (before: idle_timeout_s).
+    # Its frequency also opens 3 dB below scan_threshold_db for 6 h, and a
+    # carrier with no frame gets 3 full probes before its back-off doubles.
+    sonde_keep_s: 300
+    max_gain: 32.8          # RTL-SDR tuner gain while sweeping: AGC (gain 0) is replaced
+                            # by it, a higher manual gain capped to it; 0 = off.
+                            # A device entry's sweep_gain: <dB>|auto overrides it.
+    # [RTL-SDR / Airspy owxrx] Landing pin (2.0.17.001): a sonde decoded
+    # below max_altitude_m within max_range_km of the station (station.lat/
+    # lon must be set) and descending gets its frequency pinned, and the
+    # sweep stays on its segment so the last frames before the landing are
+    # all received. Released when it has landed (altitude steady for
+    # landed_after_s), was lost (no frame for lost_after_s) or after
+    # max_pin_s (0 = no limit); then the sweep resumes. Needs owxrx 2.0.17.001+.
+    landing_pin:
+      enabled: true
+      max_altitude_m: 3000
+      max_range_km: 30
+      descending_only: true   # false: also ascending sondes (launch site nearby)
+      landed_after_s: 180
+      lost_after_s: 120
+      max_pin_s: 3600
+
+  # 24 h band waterfall on the dashboard (owxrx RTL-SDR / Airspy): one line
+  # per minute of band_min_hz..band_max_hz in step_hz columns, filled by the
+  # band sweep and/or all SDR windows. Kept per UTC day in
+  # data/spectrum_history (about 1.8 MB/day); days older than archive_days
+  # are removed.
+  spectrum_history:
+    enabled: true
+    band_min_hz: 400000000
+    band_max_hz: 406000000
+    step_hz: 10000
+    archive_days: 7
+    autosave_png: false     # PNG of each finished UTC day to data/waterfall
+                            # (also switchable on the dashboard)
+    flatten: auto           # auto = with band sweep show dB above the noise floor
+                            # (no gain stripes/segment blocks); true / false
+
+  # Unidentified sonde detection mode (dashboard "Unidentified Sondes"):
+  # every flight is analysed when it goes silent (data/logs), separately for
+  # protocol/variant, deployment (balloon / possible dropsonde) and
+  # confirmation; owxrx channels that never decode and waterfall carriers
+  # without a sonde are kept as unexplained signals (data/analysis). Known
+  # release windows: data/campaigns.yaml (see campaigns.yaml.example).
+  # The live decoders are not changed by it.
+  unidentified:
+    enabled: true
+    notify: true                # events bell: SGM, PS-15, descending/fast first frames, possible dropsondes
+    notify_signals: true        # events bell: undecoded sonde framing (sync words, decoder rejected); plain carriers never
+    carrier_memory_days: 30     # a plain carrier seen again within this time is not IQ-recorded again
+    high_first_alt_m: 4000      # first reception at/above this counts as "high"
+    aircraft_speed_mps: 90      # horizontal speed only an aircraft reaches
+    group_window_s: 1200        # descent-only sondes within +-20 min ...
+    group_radius_km: 75         # ... and this distance form a group
+    undecoded_min_s: 30         # owxrx channel open this long without a frame -> signal
+    spectrum_threshold_db: 10   # waterfall: dB above noise ...
+    spectrum_min_minutes: 5     # ... for this many minutes without a sonde -> signal
+    # Triggered IQ preservation (owxrx 2.0.16.014+): every open channel keeps
+    # the last pre_s seconds of its baseband in RAM (~96 kHz, ci8: 0.19 MB/s;
+    # reduced automatically to ram_share of the RAM). A carrier that decodes
+    # nothing for auto_undecoded_s, a candidate sonde (SGM, PS-15, first heard
+    # high and descending, aircraft speed) or the dashboard's 'Record channel'
+    # writes it plus what follows to data/iq as SigMF (.sigmf-data/-meta) with
+    # every frame caught (.frames.jsonl). Replay: see 'openwxsdr:replay' in the meta.
+    iq:
+      enabled: true
+      pre_s: 60                 # pre-trigger buffer per channel
+      format: ci8               # ci8 | ci16
+      wide: false               # true: ~240 kHz (+-96 kHz) instead of the channel baseband (+-24 kHz)
+      auto_undecoded_s: 10      # record a carrier without any frame after this long, 0 = off
+      auto_repeat_s: 21600      # the same carrier is auto-recorded at most every 6 h
+      record_all: false         # record every channel (to test the path with known sondes)
+      candidate_s: 600          # length of a candidate recording
+      post_s: 120               # an 'undecoded' recording ends this long after a decoder starts
+      max_s: 900                # longest recording
+      max_disk_mb: 2000         # data/iq quota, oldest removed first ('keep' never)
+      min_free_mb: 1000         # keep this much disk free: oldest recordings removed, new ones refused/stopped (0 = off)
+      discard_plain_carriers: true  # automatic recordings of an unmodulated carrier (no frame, no sync word)
+                                    # are analysed and removed; no events bell entry (2.0.16.024)
+
+  # [RTL-SDR] Frequency blacklist - exclude known birdies or undecodable signals (in MHz)
   # Example: [401.90, 403.20, 405.50]
   frequency_blacklist: []
 
-  # Priority frequency - check this frequency first at startup before scanning
-  # Set to null or 0 to disable priority checking
+  # [RTL-SDR] Priority frequency - always decoded (kept open) on the dongle that covers it
+  # Set to null or 0 to disable
   priority_frequency: null  # Frequency in MHz (e.g., 405.701)
   priority_sonde_type: null  # Expected sonde type: RS41, RS92, DFM, M10, M20, iMet (null = auto-detect)
-  priority_check_timeout: 30  # Seconds to wait for decoding before starting scanner
-  # Signal detection thresholds
-  fft_size: 2048
-  detection_threshold: 14   # dB above noise floor for RTL-SDR spectrum scanning
-                            # (14 catches weak RS41; raise toward 18 if you see
-                            # birdies. DC spurs + failed-decode cache filter most.)
   scan_threshold: 10        # dB above noise floor for Airspy FFT scanning (averaged, so lower is fine)
 
-  # RS41 fast-path: a scan peak whose 3 dB width is in this range is treated as
-  # RS41 immediately, skipping the ~15s dft_detect step. DEFAULT OFF (false):
-  # skipping the correlation check is what let a narrow-measuring DFM start as
-  # RS41. With it off, every candidate is classified purely by dft_detect
-  # (auto_rx's method) — more reliable, ~15s slower per RS41. Set true per
-  # gateway where fast RS41 starts matter and DFM confusion isn't a problem.
-  rs41_fastpath: false
-  rs41_fastpath_bw_min_hz: 3500
-  rs41_fastpath_bw_max_hz: 7000
-
-  # Frequency repository listing (logs/sdrfreq_*.log + Frequencies modal).
-  # repository_threshold_db is a SEPARATE (lower) SNR than detection_threshold so
-  # weak sondes get LISTED for manual selection even though they won't be
-  # auto-decoded. Grid filter for UNCONFIRMED entries (a decoded sonde is logged
-  # 'confirmed' regardless): accept the coarse 100 kHz channel grid everywhere,
-  # PLUS the fine 10 kHz grid only inside repository_dense_ranges — the
-  # 403.0-404.0 DFM/military band routinely uses 10 kHz channels (403.13/403.55).
-  # Elsewhere the 10 kHz grid is rejected to drop RTL spurs (404.040/405.660 …).
-  repository_threshold_db: 8
-  repository_grid_hz: 100000
-  repository_grid_tol_hz: 5000
-  repository_dense_grid_hz: 10000
-  repository_dense_grid_tol_hz: 3000
-  repository_dense_ranges:
-    - [403000000, 404000000]
-
-  # Band sweep (resilience): each SDR starts at its configured center_freq and,
-  # after dwell_empty_cycles scans with no decode, retunes to the next segment
-  # center spanning band_min_hz..band_max_hz. This lets ANY single SDR cover the
-  # whole band over time, so if one dongle fails the others close its gap.
-  # Static centers give fast initial acquisition; the sweep provides fault
-  # tolerance. Opt-in (off) — enable and verify on your hardware.
-  #
-  # Recommended static center_freq per device (sdr.rtlsdr.devices), band
-  # 402.1-405.9 MHz, DC-spur-safe, ~0.8 MHz spacing (each reaches ±1.0 MHz):
-  #   device 1: 402775000   (covers ~401.8-403.8, reaches low edge 402.1)
-  #   device 2: 403625000   (covers ~402.6-404.6)
-  #   device 3: 404425000   (covers ~403.4-405.4)
-  #   device 4: 405225000   (covers ~404.2-406.2, reaches high edge 405.9)
-  band_sweep:
-    enabled: false
-    band_min_hz: 402100000
-    band_max_hz: 405900000
-    step_hz: 1920000          # segment spacing (~0.8 * 2.4 MSPS → overlapping)
-    dwell_empty_cycles: 3     # hop after this many consecutive empty scans
-
-  # Hard wall-clock cap on a single spectrum capture. On contended multi-dongle
-  # Pis a nominal dwell can inflate to minutes and wedge the worker in a libusb
-  # read; this bounds it so the first scan always completes and the device stays
-  # closeable. A wedged-read watchdog quarantines a device that exceeds ~45s.
-  scan_max_wall_s: 8.0
-
-  # Scan tuning (RTL-SDR spectrum scan pipeline): scan_check_time integrates
-  # spectrum over several seconds before peak-picking — a much cleaner peak
-  # list than a single FFT snapshot. channel_spacing_hz is the real-world
-  # minimum spacing between 2 radiosonde channels, used both as the minimum
-  # peak-to-peak distance during detection and as the grid peaks are
-  # quantized to.
-  scan_check_time: 5.0      # seconds of spectrum integration before peak-picking
-                            # (>5s on 4-dongle Pis can inflate to minutes and
-                            # starve running decoders — keep low)
-  channel_spacing_hz: 10000 # minimum peak spacing / quantization grid (Hz)
-  max_peaks: 10             # cap on candidate peaks returned per scan pass
-
-  # Scan backend (Phase 1). 'welch' (default) = pyrtlsdr + Welch per-device
-  # 2.4 MHz segment scan (uses band_sweep to cover more). 'rtl_power' = full-band
-  # rtl_power sweep: one dongle sees the whole band every scan (no sweep gaps),
-  # catching just-launched low sondes sooner. Time-shared with decoding; needs
-  # the rtl_power binary (rtl-sdr package) — auto-falls back to 'welch' if
-  # missing. Same detect_signals()/threshold for both; band_sweep ignored here.
-  scanner:
-    backend: welch            # welch | rtl_power
-    rtl_power_path: rtl_power
-    band_start_hz: 402000000
-    band_stop_hz:  406000000
-    step_hz:       1000       # rtl_power bin width
-    integration_s: 5          # rtl_power -i (weaker signals vs revisit speed)
-    crop_percent:  25
-    wall_timeout_s: 60        # a full-band sweep is ~15-25 s; too low kills the scan
-
-  # Reject candidate peaks that don't land on the channel_spacing_hz raster
-  # (e.g. 401.000-405.990 MHz in 10 kHz steps). A strong signal's own
-  # sidelobes can otherwise show up as a spurious "sonde" a few kHz off its
-  # real channel. Real sondes drift up to ~3 kHz off-raster; set false if
-  # your band plan doesn't use a fixed 10 kHz raster.
-  check_frequency_raster: true
-  raster_tolerance_hz: 3000
-
-  # Short, per-candidate correlation check duration
-  # Falls back to the legacy dft_sample_duration key below if not set.
-  detect_confirm_time: 5.0
-
-  # Scan interval override (seconds) — how long to wait between Airspy scans when no signal found
-  # Overrides receivers.scan_interval for the Airspy mode.
+  # Airspy legacy: seconds between scans when no signal was found
   airspy_scan_interval: 15
 
-  # Fixed channels — decoded immediately at startup before any scanning.
+  # [RTL-SDR] Fixed channels — always decoded, in parallel with the scan
+  # (needs fixed_channels_enable: true).
   # Up to 8 entries. Each entry: {frequency: MHz, type: RS41|DFM|...}
   # Leave empty ([]) to disable.
+  fixed_channels_enable: false
   fixed_channels: []
   # Example:
   # fixed_channels:
@@ -290,9 +318,20 @@ detection:
   use_dft_detect: true      # Enable DFT correlation detection (auto-fallback to bandwidth if unavailable)
   airspy_use_dft_detect: true  # Also classify Airspy candidates via dft_detect (captures a short IQ clip per candidate). Defaults to use_dft_detect; set false to keep the old Airspy bandwidth-only classification.
   dft_detect_path: 'dft_detect'  # Path to dft_detect binary (or just 'dft_detect' if in PATH)
-  # Capture duration is set via detection.detect_confirm_time above (falls back
-  # to the older dft_sample_duration key here if detect_confirm_time is absent).
-  # Per-station correlation thresholds (override the auto_rx-calibrated defaults):
+  # Airspy legacy captures a 5 s IQ clip per candidate for dft_detect.
+
+  # Per-type correlation thresholds for dft_detect (OPTIONAL).
+  # Defaults come from radiosonde_auto_rx's calibration study and are applied
+  # automatically — uncomment only to calibrate THIS station. A score must
+  # exceed its type's threshold (by magnitude; M10/M20 correlate negatively)
+  # before that type is accepted, otherwise bandwidth fallback is used.
+  #
+  # To calibrate: run dft_detect over a noise-only capture from this receiver
+  # to find each type's noise-floor correlation, then set the threshold roughly
+  # 0.1-0.15 above it. Too low = wrong-type decoders start on noise; too high =
+  # weak sondes get missed and silently fall back to the bandwidth guess.
+  # The "No sonde type exceeded its correlation threshold (...)" log line prints
+  # each type's actual score vs. its threshold, which is what to calibrate from.
   # dft_thresholds:
   #   RS41: 0.53
   #   RS92: 0.54
@@ -303,14 +342,14 @@ detection:
   #   LMS6: 0.60   # estimated, not from the auto_rx study
   #   MRZ:  0.60   # estimated, not from the auto_rx study
 
-  # Supported sonde types (auto-detect)
+  # [RTL-SDR] Sonde types to decode (owxrx: RS41, RS92, DFM incl. PS-15, M10, M20, iMet = iMet-4)
   sonde_types:
     - RS41        # Vaisala RS41
     - RS92        # Vaisala RS92
     - DFM         # Graw DFM
     - M10         # Meteomodem M10
     - M20         # Meteomodem M20
-    - iMet        # InterMet iMet
+    - iMet        # InterMet iMet-4 / iMet-1 (owxrx since 2.0.16.012)
     - LMS6        # Lockheed Martin LMS6
     - MRZ         # Meteo-Radiy MRZ
 
@@ -319,31 +358,11 @@ decoders:
   # Path to rs1729/RS decoder binaries
   rs1729_path: './decoders/rs1729'
 
-  # Inline DC removal via iq_dec (auto_rx method): rtl_fm -M raw → iq_dec --bo 16
-  # → decoder. In the --IQ chain iq_dec feeds the decoder directly; in the soft
-  # chain it precedes fsk_demod. iq_dec strips the residual DC offset (RTL-SDR
-  # centre spike) that sits on the sonde's centre tone, improving weak-signal
-  # yield. Requires the iq_dec binary in decoders/rs1729/ (build from rs1729/RS);
-  # if absent this silently falls back to no DC stage. Default OFF so a new
-  # pipeline stage never changes decode behaviour until verified.
-  iq_dc_block: false
-
-  # Per-frame live RSSI/SNR (RTL-SDR): route rtl_fm's IQ through a Python pump
-  # that computes rolling RSSI/SNR from the signal, so the Active-sonde tile and
-  # map popup show FRESH values every frame instead of the one-time scan value.
-  # Historically off because a stalling pump could make librtlsdr drop samples
-  # (frame-yield regression); as of v1.0.62 the pump is throttled (~10 Hz metric
-  # recompute) and its pipe buffers are enlarged, so it's cheap and stall-safe.
-  # Enable and watch frame yield; leave it on if yield is unaffected. (Airspy
-  # already provides per-frame RSSI/SNR without this.)
-  live_signal_metrics: false
-
   # Decoder timeouts
   startup_timeout: 10       # seconds
-  max_idle_time: 300        # seconds without frames before an auto-detected decoder stops and returns to scanning
-  manual_idle_time: 1800    # seconds without frames before a manual/imported "decode until lost" decoder gives up (30 min default)
+  max_idle_time: 300        # Airspy legacy: seconds without frames before the decoder returns to scanning
 
-# Vaisala RS92 GPS broadcast-ephemeris download.
+# [RTL-SDR] Vaisala RS92 GPS broadcast-ephemeris download (also used by rs92mod).
 # RS92 sondes send raw GPS pseudoranges, so rs92mod needs the current GPS-day
 # broadcast ephemeris (RINEX nav file) to solve a position. Enable to auto-
 # download it into ephemeris_dir and feed rs92mod (-e). No effect on other types.
@@ -357,31 +376,63 @@ rs92:
   ephemeris_url: 'https://igs.bkg.bund.de/root_ftp/IGS/BRDC/{yyyy}/{doy}/BRDC00WRD_R_{yyyy}{doy}0000_01D_MN.rnx.gz'
   ephemeris_dir: 'data/rs92'  # where downloaded ephemeris files are stored
 
-# Device recovery
-recovery:
-  # When an RTL-SDR wedges (a stuck libusb read inside capture_spectrum that the
-  # watchdog quarantines), reset that dongle's USB port to free the read and
-  # bring the device back instead of leaving it dead until a full restart.
-  # Needs the service to run as root (or udev perms for /dev/bus/usb). Default
-  # OFF — validate on your hardware. If the reset fails the device just stays
-  # quarantined (previous behaviour).
-  usb_reset_on_wedge: false
-  usb_reset_settle_s: 8       # wait after reset before the worker reopens the device
-  usb_reset_max_attempts: 3   # per device per session (avoids reset-looping a dead dongle)
-
 # Logging / Debug
+# Plausibility filter (2.0.16.020): a decoded frame is dropped (no log, map,
+# statistics, MQTT/UDP/HTTP or SondeHub upload) when its altitude, position or
+# speed is outside physical limits, or when it moved further than
+# speed * factor * dt (altitude: vertical speed * factor * dt) since the last
+# accepted frame of the same sonde. Older logs are cleaned the same way when
+# they are shown or analysed. All keys optional, these are the defaults.
+plausibility:
+  enabled: true
+  max_alt_m: 50000          # absolute altitude limits
+  min_alt_m: -500
+  max_speed_mps: 200        # absolute |vel_h| / |vel_v| limits
+  max_vspeed_mps: 200
+  factor: 2.0               # allowed = speed (ascent) * factor * seconds since last good frame
+  min_speed_mps: 10         # floors for the speeds used
+  min_ascent_mps: 8
+  tol_h_m: 500              # tolerance added (GPS scatter)
+  tol_v_m: 150
+  reanchor_frames: 3        # consecutive consistent rejects that replace a bad reference
+
 logging:
   debug_mode: false         # When false, verbose scanner INFO messages are suppressed (logged at DEBUG level)
   log_level: INFO           # Base log level: DEBUG, INFO, WARNING, ERROR
   debug_mqtt: false
+  level: 'INFO'             # DEBUG, INFO, WARNING, ERROR
+  file: './logs/openwxsdr.log'
 
 # Web UI Configuration
 webui:
   enabled: true
+  # Signal Intelligence view (2.0.16.017): menu button 'Signal Intelligence'
+  # with the band waterfall, unidentified sondes, unexplained signals and IQ
+  # recordings (/sigint). false: no button, those lists are not shown.
+  sigint_enable: false
+  # SIGINT RX report (2.0.16.019): HTML report in data/reports with the sondes
+  # received (number, types), a frequency table, the latest 24 h band waterfall,
+  # a written summary (identified / unidentified / special candidates) and an
+  # outlook for the next interval. true: automatic report after each interval
+  # (UTC midnight; weekly on Monday 00:00 UTC). 'Generate report now' in the
+  # Signal Intelligence view works either way.
+  sigint_report: false
+  sigint_report_interval: 24     # 24 | 48 | 72 | weekly
+  # Summary over a longer period (2.0.16.024), in data/reports as well:
+  # interval 24/48/72 -> weekly summary on Saturday 00:00 UTC (Saturday-Friday),
+  # interval weekly   -> monthly summary on the 1st of the next month 00:00 UTC.
+  sigint_report_summary: false
   host: '0.0.0.0'
   port: 5000
   debug: false
   enable_config: true
+  # Sondeview (2.0.17.002): left sliding sidebar with the sonde list, flight
+  # profiles and details. false = closed at start, the 'Sondeview' button in
+  # the header shows / hides it.
+  left_sidebar: true
+  # Right sidebar (statistics, health, SDR devices). false = only the System
+  # Statistics as a 0.8 opaque overlay in the top right corner of the map.
+  right_sidebar: true
 
   # External URL settings
   # Provider: 'openwx', 'sondehub', or 'custom'
@@ -402,6 +453,13 @@ webui:
   # Set to 0 to remove immediately when decoder stops
   # Set to high value (e.g., 3600) to keep tracks for extended periods
   sonde_retention_time: 14400  # 4 hours (default)
+  restore_on_start: true      # reload recent sondes, tracks + counters after a restart (2.0.16.030)
+
+  # Events panel (bell, top right): service start/stop, sonde start/end,
+  # manual frequencies, saved waterfalls; kept in data/events/events.jsonl.
+  events:
+    sonde_timeout_s: 180    # silent this long below landing_alt_m after the descent = 'landed'
+    landing_alt_m: 500      # metres above the station
 
 # Data Output Configuration
 output:
@@ -411,9 +469,8 @@ output:
     host: '127.0.0.1'
     port: 55672
 
-
-  # Channelizer status output (active slots, similar to receivemultisonde)
-  channelizer_status:
+  # Active-channel status output (owxrx channels / KA9Q slots) as UDP JSON
+  channel_status:
     enabled: true
     host: '127.0.0.1'
     port: 5675              # Listen with: nc -luk 5675
@@ -423,17 +480,29 @@ output:
   log:
     enabled: true
     path: './data/logs'
-    format: 'json'
 
-  # Telemetry update interval
-  update_interval: 1        # seconds
-
-# Logging Configuration
-logging:
-  level: 'INFO'             # DEBUG, INFO, WARNING, ERROR
-  file: './logs/openwxsdr.log'
-  max_size: 10485760        # 10 MB
-  backup_count: 5
+# ============================================================
+# Data Input: telemetry from other receivers (2.0.18.008)
+# ============================================================
+input:
+  # radiosonde_auto_rx "PAYLOAD_SUMMARY" UDP JSON (auto_rx station.cfg:
+  # payload_summary_enabled/host/port; Chasemapper reads the same packets).
+  # Received sondes show on the map, in the logfiles and statistics with
+  # receiver 'UDP <station>'. They are NOT uploaded again (the other
+  # receiver does that) unless 'forward' says so.
+  udp_payload_summary:
+    enabled: false
+    host: '0.0.0.0'         # listen address; 0.0.0.0 also receives broadcasts
+    port: 55673             # auto_rx default; keep it different from output.udp.port (55672)
+    allowed_sources: []     # sender IPs or networks, e.g. ['192.168.1.0/24']; empty = any
+    stations: []            # only these auto_rx station names; empty = all
+    ignore_stations: []     # drop these station names
+    skip_if_local_s: 60     # drop a sonde's external frames while we decoded it ourselves within this many s; 0 = keep both
+    forward:                # pass external frames on to these outputs (default: none)
+      sondehub: false
+      mqtt: false
+      http: false
+      udp: false
 
 # ============================================================
 # OpenWX Gateway Upload
@@ -461,6 +530,9 @@ openwx:
     tls_insecure: true            # Accept brokers by IP/self-signed cert without CA validation
     tls_ca_certs: ''              # Optional CA bundle path for strict TLS validation
     transport: 'tcp'              # MQTT transport
+    publish_spectrum: false       # Opt-in: 1 band waterfall line/min (dB above noise, ~0.8 kB)
+                                  # to OPENWXSDR/<callsign>/spectrum for the network waterfall
+                                  # on mqtt.openwx.de (needs owxrx + detection.spectrum_history)
 
 # ============================================================
 # SondeHub Upload
@@ -482,7 +554,11 @@ sondehub:
   uploader_alt: 0                           # Must match station.alt above
   upload_rate_s: 10                         # Upload interval in seconds (1-10 recommended for tracking)
   listener_upload_interval_s: 900           # Listener metadata upload interval in seconds
-# Import API for automatic sonde detection
+
+# ============================================================
+# Import API: nearby sondes from api.opnwx.de are pinned on the SDR
+# that covers their frequency
+# ============================================================
 import_api:
   enabled: false
   url: 'api.opnwx.de'
@@ -493,3 +569,7 @@ import_api:
   time_range_minutes: 30
   sonde_type: 'all'
   max_sondes: 3
+  # [RTL-SDR] an imported channel is released ...
+  reassign_cooldown_s: 600    # ... after this long without a frame
+  landed_alt_m: 3000          # ... or when it went quiet below this altitude;
+  landed_cooldown_s: 21600    # that serial is then not imported again for this long

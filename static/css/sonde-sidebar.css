@@ -1,0 +1,179 @@
+/* OpenWXSDR2 Sondeview sidebar + sonde popup 2.0.17.004 (static/js/sonde-sidebar.js)
+ * Ported from the OpenWX.de Sondeview sidebar (assets/css/sonde-sidebar.css 1.1.0) and the
+ * live sonde popup (assets/css/live-ui.css 1.5.0), adapted to Bootstrap 5 + Bootstrap Icons.
+ * Copyright (C) 2026 by Meinhard F. Guenther, DL2MF - OpenWX.de, GPL v2+ */
+
+/* ---------- left sliding sidebar ---------- */
+.main-container { position: relative; }
+.owx-sb {
+    flex: 0 0 auto; width: 270px; height: 100%; overflow: hidden; background: #fff;
+    border-right: 1px solid #dee2e6; box-shadow: 2px 0 8px rgba(0,0,0,.08); z-index: 900;
+    transition: width .35s ease, box-shadow .35s ease;
+}
+.owx-sb.owx-sb-hidden { width: 0; border-right: 0; box-shadow: none; }
+.owx-sb-inner { width: 270px; height: 100%; display: flex; flex-direction: column; }
+.owx-sb-top { flex: 0 0 auto; background: #f8f9fa; border-bottom: 1px solid #dee2e6; }
+.owx-sb-title { display: flex; align-items: center; gap: 6px; padding: 8px 8px 6px 12px; font-size: 16px; color: #333; }
+.owx-sb-title > span:first-child { flex: 1 1 auto; white-space: nowrap; }
+.owx-sb-count { display: inline-block; margin-left: 4px; background: #00a0c6; color: #fff; border-radius: 10px;
+    padding: 0 7px; font-size: 12px; font-weight: 700; line-height: 18px; vertical-align: 1px; }
+.owx-sb-tbtn { border: 1px solid #ccc; background: #fff; color: #555; border-radius: 4px; width: 26px; height: 24px;
+    padding: 0; font-size: 13px; line-height: 22px; text-align: center; }
+.owx-sb-tbtn:hover { background: #e9ecef; }
+.owx-sb-tbtn.active { background: #0dcaf0; border-color: #0dcaf0; color: #fff; }
+.owx-sb-filterbox { padding: 0 8px 7px; }
+.owx-sb-filterbox input { width: 100%; font-size: 12px; padding: 4px 8px; border: 1px solid #ccc; border-radius: 4px; }
+.owx-sb-list { flex: 1 1 auto; overflow-y: auto; background: #fff; }
+.owx-sb-group { padding: 4px 10px; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .4px;
+    color: #8a97a0; background: #f4f7f9; border-bottom: 1px solid #e5eaee; }
+@media (max-width: 767px) {
+    .owx-sb { position: absolute; top: 0; left: 0; bottom: 0; z-index: 1100; }
+}
+
+/* sonde rows (as OpenWX.de) */
+.owx-sb-row { border-bottom: 1px solid #ddd; }
+.owx-sb-head { display: flex; align-items: center; cursor: pointer; padding: 4px 6px 4px 8px; min-height: 40px; }
+.owx-sb-head:hover { background: #eef7fb; }
+.owx-sb-open > .owx-sb-head { background: #e3f2f8; }
+.owx-sb-name { flex: 1 1 auto; min-width: 0; line-height: 1.2; }
+.owx-sb-id { font-size: 13px; font-weight: 600; color: #333; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.owx-sb-sub { font-size: 11px; color: #777; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.owx-sb-alt { margin-left: 6px; color: #00799a; }
+.owx-sb-sparkbox { flex: 0 0 84px; height: 28px; margin: 0 4px; }
+.owx-sb-spark { display: block; }
+.owx-sb-spark polygon { fill: #bfe6f3; stroke: none; }
+.owx-sb-spark polyline { fill: none; stroke: #00a0c6; stroke-width: 1.3; vector-effect: non-scaling-stroke; }
+.owx-sb-spark-quiet polygon, .owx-sb-spark-landed polygon { fill: #e2e2e2; }
+.owx-sb-spark-quiet polyline, .owx-sb-spark-landed polyline { stroke: #999; }
+.owx-sb-spark-none { stroke: #ccc; stroke-dasharray: 3 3; }
+.owx-sb-state { flex: 0 0 14px; text-align: center; font-size: 14px; color: #00a0c6; }
+.owx-sb-quiet .owx-sb-state, .owx-sb-landed .owx-sb-state { color: #999; font-size: 12px; }
+.owx-sb-quiet .owx-sb-id, .owx-sb-landed .owx-sb-id { color: #666; }
+.owx-sb-live.owx-sb-decoding > .owx-sb-head { box-shadow: inset 3px 0 0 #28a745; }
+.owx-sb-detail { padding: 6px 8px 8px 8px; background: #f4f7f9; font-size: 12px; border-top: 1px solid #d6e9f1; }
+.owx-sb-btns { display: flex; flex-wrap: wrap; gap: 3px; margin: 0 0 6px 0; }
+.owx-sb-btns .btn { padding: 1px 7px; font-size: 11px; border-radius: 4px; background: #fff; border: 1px solid #ccc; color: #333; }
+.owx-sb-btns .btn:hover { background: #e9ecef; }
+.owx-sb-btns .btn.owx-sb-close { color: #c9302c; }
+.owx-sb-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 5px 6px; }
+.owx-sb-f { background: #fff; border-radius: 6px; padding: 4px 6px; box-shadow: 0 1px 2px rgba(0,0,0,.08); min-width: 0; }
+.owx-sb-wide { grid-column: 1 / -1; }
+.owx-sb-l { font-size: 10px; text-transform: uppercase; color: #8a97a0; letter-spacing: .3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.owx-sb-l .bi { color: #00a0c6; width: 12px; display: inline-block; text-align: center; }
+.owx-sb-v { font-size: 13px; font-weight: 600; color: #222; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.owx-sb-v small { font-weight: normal; color: #888; font-size: 11px; }
+.owx-sb-v a { color: #00a0c6; text-decoration: none; }
+.owx-sb-num { font-size: 12px; }
+.owx-sb-v small.owx-sb-2nd { display: block; line-height: 1.2; }
+.owx-sb-badge { display: inline-block; padding: 0 6px; border-radius: 10px; font-size: 10px; font-weight: 600; line-height: 15px;
+    color: #fff; white-space: nowrap; vertical-align: middle; }
+.owx-sb-badge-big { font-size: 11px; line-height: 18px; padding: 0 8px; }
+.owx-sb-sats { display: inline-flex; align-items: flex-end; gap: 1px; height: 16px; vertical-align: -2px; }
+.owx-sb-sats i { display: block; width: 4px; background: #dde3e7; border-radius: 1px; }
+.owx-sb-good i.on { background: #28a745; }
+.owx-sb-fair i.on { background: #f0ad4e; }
+.owx-sb-poor i.on { background: #d9534f; }
+.owx-sb-batt { position: relative; display: inline-block; width: 30px; height: 14px; border: 2px solid #666; border-radius: 3px; vertical-align: -2px; margin-right: 4px; }
+.owx-sb-batt:after { content: ''; position: absolute; right: -5px; top: 3px; width: 3px; height: 5px; background: #666; border-radius: 0 1px 1px 0; }
+.owx-sb-batt span { position: absolute; left: 1px; top: 1px; bottom: 1px; max-width: calc(100% - 2px); border-radius: 1px; }
+.owx-sb-batt.owx-sb-good span { background: #28a745; }
+.owx-sb-batt.owx-sb-fair span { background: #f0ad4e; }
+.owx-sb-batt.owx-sb-poor span { background: #d9534f; }
+.owx-sb-rxhead { margin: 8px 0 3px 0; font-weight: 600; color: #333; }
+.owx-sb-rxhead .bi { color: #00a0c6; }
+.owx-sb-rx { width: 100%; background: #fff; border-radius: 6px; box-shadow: 0 1px 2px rgba(0,0,0,.08); font-size: 11px; }
+.owx-sb-rx th { font-size: 10px; text-transform: uppercase; color: #8a97a0; font-weight: normal; padding: 3px 5px; border-bottom: 1px solid #e5eaee; }
+.owx-sb-rx td { padding: 2px 5px; white-space: nowrap; }
+.owx-sb-empty { padding: 16px 10px; color: #888; font-size: 12px; text-align: center; }
+.owx-sb-empty .bi { display: block; font-size: 32px; opacity: .3; margin-bottom: 6px; }
+
+/* Sondeview button in the header */
+.owx-sondeview-btn.active { background: #0dcaf0 !important; border-color: #0dcaf0 !important; color: #111 !important; }
+
+/* ---------- right sidebar off: System Statistics as 0.8 overlay top right ---------- */
+/* 2.0.17.004: the right sidebar holds two panels; normally they do not exist as boxes */
+.owx-rs-panel { display: contents; }
+.owx-rs-close { display: none; }
+body.owx-no-right-sidebar .sidebar {
+    position: absolute; top: 10px; right: 10px; width: 290px; max-width: calc(100% - 70px); height: auto; max-height: calc(100% - 20px);
+    overflow: visible; z-index: 1000; background: transparent; border: 0; box-shadow: none;
+    display: flex; flex-direction: column; gap: 8px; pointer-events: none;
+}
+body.owx-no-right-sidebar .owx-rs-panel {
+    display: block; pointer-events: auto; background: rgba(255,255,255,.8); border: 1px solid #e3e7ea; border-radius: 8px;
+    box-shadow: 0 2px 10px rgba(0,0,0,.18);
+}
+body.owx-no-right-sidebar #owxHealthPanel { display: none; min-height: 0; overflow-y: auto; }
+body.owx-no-right-sidebar.owx-health-open #owxHealthPanel { display: block; }
+body.owx-no-right-sidebar .owx-rs-close { display: inline-block; width: 8px; height: 8px; padding: 4px; font-size: 9px; }
+/* System Health + SDR devices panel, compact like the statistics */
+body.owx-no-right-sidebar #owxHealthPanel .section-header { margin-top: 0 !important; }
+body.owx-no-right-sidebar .health-status { padding: 2px 10px 4px; }
+body.owx-no-right-sidebar .health-item { padding: 4px 0; border-bottom-color: rgba(0,0,0,.05); }
+body.owx-no-right-sidebar .health-label, body.owx-no-right-sidebar .health-value { font-size: 11px; }
+body.owx-no-right-sidebar #devicesTable { padding: 0 6px 6px; }
+body.owx-no-right-sidebar #devicesTable table { font-size: 10px !important; }
+body.owx-no-right-sidebar #devicesTable th, body.owx-no-right-sidebar #devicesTable td { padding: 3px 4px !important; }
+body.owx-no-right-sidebar #devicesTable td * { font-size: 10px !important; }
+body.owx-no-right-sidebar .sidebar-sticky-top { position: static; background: transparent; }
+body.owx-no-right-sidebar .sidebar .section-header { background: transparent; border-radius: 8px 8px 0 0; border-bottom-color: rgba(0,0,0,.08); }
+/* compact overlay (sonde details are in the left sidebar) */
+body.owx-no-right-sidebar .sidebar .section-header { padding: 6px 10px; font-size: 11px; }
+body.owx-no-right-sidebar .sidebar .section-header .btn { font-size: 10px !important; padding: 1px 6px !important; margin-right: 4px !important; }
+body.owx-no-right-sidebar .sidebar .stats-reset-btn { width: 22px; height: 22px; font-size: 11px; }
+body.owx-no-right-sidebar .sidebar .stat-card { background: rgba(248,249,250,.8); padding: 6px 4px; border-radius: 6px; }
+body.owx-no-right-sidebar .stats-grid.stats-grid-top { padding: 8px 8px 3px; gap: 6px; }
+body.owx-no-right-sidebar .stats-grid.stats-grid-more { padding: 3px 8px 8px; gap: 6px; }
+body.owx-no-right-sidebar .stat-value { font-size: 20px; }
+body.owx-no-right-sidebar .stat-value.small-font { font-size: 11px; }
+body.owx-no-right-sidebar .stat-value.two-line { font-size: 13px; }
+body.owx-no-right-sidebar .stat-label { font-size: 9px; margin-top: 3px; }
+body.owx-no-right-sidebar #cpuMemChartWrap { height: 70px !important; }
+
+/* ---------- sonde popups (OpenWX.de live popup style, 0.8 opaque) ---------- */
+.leaflet-popup.owx-pp-popup .leaflet-popup-content-wrapper { background: rgba(255,255,255,.8); border-radius: 8px;
+    box-shadow: 0 3px 14px rgba(0,0,0,.25); padding: 0; }
+.leaflet-popup.owx-pp-popup .leaflet-popup-content { margin: 0; color: #333; font: 12px/1.35 "Helvetica Neue", Arial, Helvetica, sans-serif; width: auto !important; }
+.leaflet-popup.owx-pp-popup .leaflet-popup-tip { background: rgba(255,255,255,.8); box-shadow: 0 3px 14px rgba(0,0,0,.2); }
+.leaflet-popup.owx-pp-popup a.leaflet-popup-close-button { color: #999; top: 6px; right: 4px; }
+.owx-pp { padding: 8px 10px; width: 275px; }
+.owx-pp-small { width: 230px; }
+.owx-pp-head { display: flex; align-items: center; gap: 6px; padding: 0 16px 6px 0; margin-bottom: 6px; border-bottom: 2px solid #00a0c6; }
+.owx-pp-id { font-size: 14px; font-weight: 700; color: #222; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.owx-pp-tag { margin-left: auto; background: #e1f3f9; color: #00799a; border-radius: 8px; padding: 0 7px; font-size: 10px; font-weight: 600; line-height: 16px; white-space: nowrap; }
+.owx-pp-time { color: #666; font-size: 11px; margin-bottom: 6px; display: flex; align-items: center; gap: 5px; }
+.owx-pp-time .bi { color: #00a0c6; }
+.owx-pp-time .owx-pp-age { margin-left: auto; }
+.owx-pp-age { display: inline-block; padding: 0 6px; border-radius: 8px; font-size: 10px; font-weight: 600; line-height: 15px; white-space: nowrap; }
+.owx-pp-age-live    { background: #e3f6ea; color: #1e7e44; }
+.owx-pp-age-recent  { background: #fff3d6; color: #a86b00; }
+.owx-pp-age-delayed { background: #e1f3f9; color: #00799a; }
+.owx-pp-age-old     { background: #f1f1f3; color: #888; }
+.owx-pp-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+.owx-pp-f { background: rgba(246,248,249,.8); border-radius: 5px; padding: 3px 6px 4px; min-width: 0; }
+.owx-pp-wide { grid-column: 1 / -1; }
+.owx-pp-l { font-size: 9px; text-transform: uppercase; letter-spacing: .4px; color: #8a949b; font-weight: 600; white-space: nowrap; }
+.owx-pp-l .bi { color: #00a0c6; width: 11px; display: inline-block; text-align: center; }
+.owx-pp-v { font-size: 12px; color: #222; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.owx-pp-v small { color: #777; font-weight: 400; }
+.owx-pp-up { color: #1e9e57; font-weight: 600; }
+.owx-pp-down { color: #d9534f; font-weight: 600; }
+.owx-pp-flat { color: #888; font-weight: 600; }
+.owx-pp-row { margin-top: 5px; font-size: 11px; color: #555; line-height: 1.4; }
+.owx-pp-row > .bi { color: #00a0c6; width: 13px; display: inline-block; text-align: center; }
+.owx-pp-btns { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 7px; padding-top: 6px; border-top: 1px solid #eef1f3; }
+.owx-pp-btns .btn { padding: 1px 7px; font-size: 11px; border-radius: 4px; }
+.owx-pp-btns .btn-light { background: #fff; border: 1px solid #ccc; color: #333; }
+/* 2.0.17.005 track popups (start / burst / last position) as map.openwx.de, burst marker red ring */
+.owx-pp-track { width: 296px; }
+.owx-pp-track .owx-pp-tag { margin-right: 4px; }
+.owx-pp-tag .bi { font-size: 9px; }
+.owx-pp-tag-start { background: #e1f3f9; color: #00799a; }
+.owx-pp-tag-burst { background: #fbe9e8; color: #c9302c; }
+.owx-pp-sub { margin: 6px 0 3px; font-size: 9px; text-transform: uppercase; letter-spacing: .4px; color: #8a949b; font-weight: 700;
+  border-top: 1px solid #eef1f3; padding-top: 4px; }
+.owx-pp-track .owx-pp-sub + .owx-pp-grid .owx-pp-up, .owx-pp-track .owx-pp-sub + .owx-pp-grid .owx-pp-down { font-size: 11px; }
+.owx-pp-v .owx-pp-age { vertical-align: 1px; }
+.owx-burst-icon { background: none; border: 0; }
+.owx-burst-ring { box-sizing: border-box; width: 15px; height: 15px; border-radius: 50%; border: 2px solid #d9534f;
+  background: rgba(217, 83, 79, 0.3); }

@@ -37,6 +37,19 @@
 #    GET  /api/health           SDR, decoder, MQTT, SondeHub health status
 #    GET  /api/devices          SDR device assignments and decoder states
 #    GET  /api/spectrum         Live spectrum data for waterfall display
+#    GET  /api/spectrum_history 24 h band waterfall 400-406 MHz (10 kHz, 1 line/min)
+#    POST /api/spectrum_history/save_png  waterfall PNG to data/waterfall
+#    GET  /api/sweep_learning   band sweep modes (2.0.18.005): mode per SDR, AI channel table + plan
+#    GET  /api/analysis/tracks   analysed flights (dropsonde/unidentified candidates)
+#    POST /api/analysis/rescan   re-analyse data/logs; POST /api/analysis/confirm verdict
+#    GET  /api/analysis/signals  unexplained signals (undecoded channels, waterfall)
+#    GET  /api/iq/recordings, /api/iq/file/<name>/<data|meta|frames>; POST /api/iq/record, /api/iq/keep
+#    POST/GET /api/iq/replay/<name> (decode again with owxrx), GET /api/iq/audio/<name> (FM audio WAV), 2.0.16.024
+#    GET  /sigint               Signal Intelligence view (sigint_enable, 2.0.16.017)
+#    GET  /api/sigint/reports, POST /api/sigint/reports/generate, GET /sigint/report/<name>
+#                               SIGINT RX reports (sigint_report, sigint_report_interval, 2.0.16.019)
+#    GET  /api/analysis/signal_spectrum?freq_hz=&first=&last=, /api/iq/spectrum/<name>  signal spectrum popup (2.0.16.015)
+#    GET  /api/events           Operator events (POST /api/events/clear, GET /api/events/export)
 #
 #  Features: per-sonde CSV log files, GPS jump sanity filter, configurable
 #  sonde retention time, systemd service status modal, runtime config API.
@@ -45,7 +58,6 @@
 """
 
 import os
-import sys
 import socket
 import subprocess
 import shutil
@@ -56,11 +68,20 @@ import uuid
 # Import version info from package
 from .. import __version__, __build_date__
 from ..hardware_info import detect_host_hardware
+from ..host_os import memory_available_bytes as host_memory_available, memory_percent as host_memory_percent, process_cpu_percent
+from ..host_os import (IS_ANDROID, IS_WINDOWS, connected_rtlsdr_serials, disk_root, memory_total_bytes,
+                       service_status, uptime_seconds as host_uptime_seconds)
+# own name: the /api/service_control route function in _setup_routes would shadow it
+from ..host_os import service_control as host_service_control
+from ..event_log import get_event_log
+from ..analysis.plausibility import clean_points, config_of as plausibility_config
+from ..analysis.service import get_analysis
+from ..analysis.sigint_report import get_report_service, reset_report_service
 import logging
 import threading
 import math
 import re
-from flask import Flask, render_template, jsonify, request, send_file, send_from_directory, Response
+from flask import Flask, render_template, jsonify, request, send_file, send_from_directory, Response, redirect
 from flask_cors import CORS
 from typing import Dict, List, Set, Optional
 from datetime import datetime, timedelta
@@ -72,6 +93,28 @@ except ImportError:
     PSUTIL_AVAILABLE = False
 
 from ..decoders.models import SondeTelemetry
+
+
+def _json_safe(value):
+    """NaN/inf (an M10/M20 frame without GPS fix logs 'Altitude: nan m') are
+    not valid JSON; the browser's JSON parser then rejects the whole RX
+    statistics result. Replace them with None, recursively."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return value
+
+
+def static_img_dir(static_dir: str, assets_dir: str, filename: str) -> str:
+    """Folder that serves /static/img/<filename>: static/img when the file is
+    there (Pi installs with old copies), otherwise assets/img (in the repo)."""
+    own = os.path.join(static_dir, 'img')
+    if os.path.isfile(os.path.join(own, filename)):
+        return own
+    return os.path.join(assets_dir, 'img')
 
 
 class _RxStatsError(Exception):
@@ -86,6 +129,7 @@ class WebUI:
     
     def __init__(self, config: dict):
         self.config = config
+        self._plaus_cfg = plausibility_config(config)
         self.logger = logging.getLogger('WebUI')
         
         self.enabled = config['webui']['enabled']
@@ -116,6 +160,7 @@ class WebUI:
         # cached and only the diff (new bytes / new-or-changed files) gets (re-)read on each
         # call, instead of rescanning the entire log history from scratch every time.
         self._rx_stats_cache_lock = threading.Lock()
+        self._rx_stats_save_lock = threading.Lock()
         self._rx_stats_activity_cache: Dict[str, dict] = {}   # activity logfile name -> parsed events + byte offset
         self._rx_stats_file_cache: Dict[str, dict] = {}       # sonde logfile path -> frame/altitude scan result
         self._rx_stats_cache_path = os.path.join('data', 'logs', '.rx_stats_cache.json')
@@ -127,6 +172,20 @@ class WebUI:
 
         # Keep significantly more points so long flights remain one continuous track.
         self.max_track_points = int(config.get('webui', {}).get('max_track_points', 20000))
+
+        # 2.0.16.030: frame counters and the Frequencies tile survive a service
+        # restart (data/webui_state.json); recent sondes + tracks are reloaded
+        # from their logfiles in start() (_restore_recent_sondes).
+        self._ui_state_path = os.path.join('data', 'webui_state.json')
+        self._ui_state_saved = 0.0
+        self.restore_on_start = bool(config.get('webui', {}).get('restore_on_start', True))
+        if self.restore_on_start:
+            self._load_ui_state()
+        try:
+            import atexit
+            atexit.register(lambda: self._save_ui_state(force=True))
+        except Exception:
+            pass
         
         # Create log directory
         os.makedirs('data/logs', exist_ok=True)
@@ -152,11 +211,13 @@ class WebUI:
         self.external_url_provider = str(webui_config.get('external_url_provider', 'openwx'))
         self.external_url_custom = str(webui_config.get('external_url_custom', ''))
         self.enable_config = bool(webui_config.get('enable_config', True))
+        # 2.0.17.002: Sondeview sidebar on the left open at start; right sidebar
+        # (false = only System Statistics as an overlay top right)
+        self.left_sidebar = self._cfg_bool(webui_config.get('left_sidebar', True))
+        self.right_sidebar = self._cfg_bool(webui_config.get('right_sidebar', True))
         
         # References to other components for health monitoring
-        self.spectrum_analyzer = None
         self.decoder_manager = None
-        self.flux242_receiver = None
         self.ka9q_receiver = None
         self.mqtt_output = None
         self.sondehub_output = None
@@ -168,7 +229,8 @@ class WebUI:
         templates_dir = os.path.join(project_root, 'templates')
         static_dir = os.path.join(project_root, 'static')
         self.assets_dir = os.path.join(project_root, 'assets')  # Store assets path for route
-        
+        self.static_dir = static_dir
+
         # Create Flask app with absolute paths
         self.app = Flask(__name__, 
                         template_folder=templates_dir,
@@ -180,6 +242,7 @@ class WebUI:
         self._setup_routes()
         
         self.server_thread = None
+        self._server = None          # werkzeug server (_run_server), for stop()
     
     def _setup_routes(self):
         """Setup Flask routes"""
@@ -188,7 +251,13 @@ class WebUI:
         def serve_assets(filename):
             """Serve files from assets directory"""
             return send_from_directory(self.assets_dir, filename)
-        
+
+        @self.app.route('/static/img/<path:filename>')
+        def serve_static_img(filename):
+            """Map marker images: static/img if present, else assets/img (the
+            repo and the Windows build only have assets/img)."""
+            return send_from_directory(static_img_dir(self.static_dir, self.assets_dir, filename), filename)
+
         @self.app.route('/')
         def index():
             """Main map page"""
@@ -206,7 +275,9 @@ class WebUI:
                                  version=__version__,
                                  build_date=__build_date__,
                                  static_js_v=self._static_js_version(),
-                                 enable_config=self.enable_config)
+                                 enable_config=self.enable_config,
+                                 left_sidebar=self.left_sidebar,
+                                 right_sidebar=self.right_sidebar)
 
         @self.app.route('/dashboard')
         def dashboard():
@@ -216,7 +287,24 @@ class WebUI:
                                  callsign=self.config['station']['callsign'],
                                  build_date=__build_date__,
                                  static_js_v=self._static_js_version(),
-                                 enable_config=self.enable_config)
+                                 enable_config=self.enable_config,
+                                 sigint_enable=self._sigint_enabled(),
+                                 sigint_view=False)
+
+        @self.app.route('/sigint')
+        def sigint_view():
+            """Signal Intelligence view (2.0.16.017): band waterfall, unidentified
+            sondes, unexplained signals and IQ recordings. Only with sigint_enable."""
+            if not self._sigint_enabled():
+                return redirect('/dashboard')
+            return render_template('dashboard.html',
+                                 version=__version__,
+                                 callsign=self.config['station']['callsign'],
+                                 build_date=__build_date__,
+                                 static_js_v=self._static_js_version(),
+                                 enable_config=self.enable_config,
+                                 sigint_enable=True,
+                                 sigint_view=True)
 
         @self.app.route('/testresult')
         @self.app.route('/testresults')
@@ -251,27 +339,52 @@ class WebUI:
                         continue
                     
                     latest = data[-1]
+                    # The first positioned frame, for the launch marker popup
+                    # (the latest frame says nothing about where it started).
+                    first = next((p for p in data if p.get('lat') and p.get('lon')), None)
+
+                    # A frame without a position (landing, weak signal) must not
+                    # blank the tile: keep each value's last good reading from
+                    # the last 600 frames (about 10 min).
+                    def last_good(key, _data=data[-600:]):
+                        for p in reversed(_data):
+                            v = p.get(key)
+                            if v is not None:
+                                return v
+                        return None
                     sonde_info = {
                         'id': serial,  # Use 'id' to match frontend expectations
                         'serial': serial,  # Also include 'serial' for compatibility
                         'type': latest.get('type', 'Unknown'),
                         'subtype': latest.get('subtype'),
-                        'lat': latest.get('lat'),
-                        'lon': latest.get('lon'),
-                        'alt': latest.get('alt'),
-                        'vel_h': latest.get('vel_h'),
-                        'vel_v': latest.get('vel_v'),
-                        'heading': latest.get('heading'),
+                        'lat': last_good('lat'),
+                        'lon': last_good('lon'),
+                        'alt': last_good('alt'),
+                        'vel_h': last_good('vel_h'),
+                        'vel_v': last_good('vel_v'),
+                        'heading': last_good('heading'),
                         'frequency': latest.get('frequency'),
                         'rssi': latest.get('rssi'),
                         'snr': latest.get('snr'),
-                        'battery': latest.get('batt'),  # battery voltage (M10/M20/DFM tiles show this instead of SNR)
-                        'temp': latest.get('temp'),
-                        'humidity': latest.get('humidity'),
-                        'pressure': latest.get('pressure'),
+                        'battery': last_good('batt'),  # battery voltage (M10/M20/DFM tiles show this instead of SNR)
+                        'temp': last_good('temp'),
+                        'humidity': last_good('humidity'),
+                        'pressure': last_good('pressure'),
+                        'burst_timer': self._current_burst_timer(data),
+                        'sats': last_good('sats'),
+                        'profile': self._alt_profile(data),  # 2.0.17.002 Sondeview flight profile
                         'frame': latest.get('frame', 0),
                         'path': [[p.get('lat'), p.get('lon')] for p in data if p.get('lat') and p.get('lon')],
                         'timestamp': latest.get('timestamp'),
+                        'first_frame': {
+                            'alt': first.get('alt'),
+                            'timestamp': first.get('timestamp'),
+                            'frequency': first.get('frequency'),
+                            'lat': first.get('lat'),
+                            'lon': first.get('lon'),
+                            'frame': first.get('frame'),
+                        } if first else None,
+                        'burst': self._burst_point(data),  # 2.0.17.005 burst marker (red ring)
                         'reception_time': latest.get('reception_time', latest.get('timestamp'))  # Use reception_time for active detection
                     }
                     sondes.append(sonde_info)
@@ -472,14 +585,7 @@ class WebUI:
                                 last_frame_time = frame_time
                 
                 # Check SDR mode and get status (no lock needed - read-only component references)
-                # Check if using flux242 mode
-                if self.flux242_receiver is not None:
-                    # Flux242 mode
-                    decoder_status = 'flux242'
-                    active_decoders = len(self.flux242_receiver.active_sondes) if hasattr(self.flux242_receiver, 'active_sondes') else 0
-                    rtlsdr_status = 'flux242' if self.flux242_receiver.running else 'disconnected'
-                # Check if using KA9Q mode
-                elif self.ka9q_receiver is not None:
+                if self.ka9q_receiver is not None:
                     # KA9Q mode
                     decoder_status = 'running' if getattr(self.ka9q_receiver, 'running', False) else 'stopped'
                     active_decoders = self.ka9q_receiver.get_decoder_count() if hasattr(self.ka9q_receiver, 'get_decoder_count') else 0
@@ -502,17 +608,11 @@ class WebUI:
                     if active_decoders > 0:
                         rtlsdr_status = 'decoding'
                     elif self.decoder_manager is not None and hasattr(self.decoder_manager, 'get_worker_status'):
-                        # New RTLSDRDeviceManager: check if any worker is scanning
                         scanning = any(
-                            w['state'] == 'scanning'
+                            str(w['state']).lower() == 'scanning'
                             for w in self.decoder_manager.get_worker_status()
                         )
                         rtlsdr_status = 'scanning' if scanning else 'connected'
-                    elif self.spectrum_analyzer is not None:
-                        if self.spectrum_analyzer.sdr is not None:
-                            rtlsdr_status = 'connected'
-                        else:
-                            rtlsdr_status = 'disconnected'
                 
                 return jsonify({
                     'rtlsdr': {
@@ -538,7 +638,7 @@ class WebUI:
             devices = []
 
             # Only enumerate RTL-SDR serials in RTL-SDR mode;
-            # Airspy/flux242/ka9q don't have RTL-SDR serial numbers.
+            # Airspy/KA9Q don't have RTL-SDR serial numbers.
             sdr_type = self.config.get('sdr', {}).get('type', 'rtlsdr')
             if sdr_type == 'rtlsdr':
                 connected_serials = self._get_connected_rtlsdr_serials()
@@ -549,7 +649,6 @@ class WebUI:
             if self.ka9q_receiver is not None:
                 # Get active streams from KA9Q receiver
                 active_streams = self.ka9q_receiver.get_active_streams() if hasattr(self.ka9q_receiver, 'get_active_streams') else []
-                active_decoders = self.ka9q_receiver.get_decoder_count() if hasattr(self.ka9q_receiver, 'get_decoder_count') else 0
                 
                 for stream in active_streams:
                     devices.append({
@@ -574,16 +673,6 @@ class WebUI:
                         'active_sondes': 0,
                         'present': True
                     })
-            # Check if using flux242 mode
-            elif self.flux242_receiver is not None:
-                devices.append({
-                    'serial': 'Flux242',
-                    'status': 'decoding' if self.flux242_receiver.running else 'disconnected',
-                    'frequency': self.config.get('sdr', {}).get('flux242', {}).get('center_freq', 0) / 1e6,
-                    'sonde_type': 'Multi (5-6 sondes)',
-                    'active_sondes': len(self.flux242_receiver.active_sondes) if hasattr(self.flux242_receiver, 'active_sondes') else 0,
-                    'present': True
-                })
             elif self.decoder_manager is not None:
                 # Check for new RTLSDRDeviceManager (has per-worker status)
                 if hasattr(self.decoder_manager, 'get_worker_status'):
@@ -605,41 +694,6 @@ class WebUI:
                             'decode_source': ws.get('decode_source'),
                             'sweep_enabled': ws.get('sweep_enabled', False),
                         })
-                else:
-                    # Legacy DecoderManager
-                    device_configs = self.decoder_manager.device_configs
-                    first_device   = self.decoder_manager.first_device_serial
-
-                    for device_config in device_configs:
-                        device_serial = device_config.get('serial', '0')
-                        present = (device_serial in connected_serials) if connected_serials is not None else True
-
-                        device_info = {
-                            'serial':       device_serial,
-                            'status':       'disconnected' if not present else 'idle',
-                            'frequency':    None,
-                            'sonde_type':   None,
-                            'active_sondes': 0,
-                            'present':      present
-                        }
-
-                        if present:
-                            if device_serial == first_device and self.spectrum_analyzer is not None:
-                                if self.spectrum_analyzer.running:
-                                    device_info['status'] = 'scanning'
-                                    device_info['frequency'] = device_config.get('center_freq', 0) / 1e6
-
-                            with self.decoder_manager.lock:
-                                for freq, active in self.decoder_manager.active_decoders.items():
-                                    if active.device_serial == device_serial:
-                                        device_info['status'] = 'decoding'
-                                        device_info['frequency'] = freq / 1e6
-                                        device_info['sonde_type'] = active.decoder.sonde_type if hasattr(active.decoder, 'sonde_type') else 'Unknown'
-                                        device_info['active_sondes'] += 1
-                                        break
-
-                        devices.append(device_info)
-
             return jsonify({
                 'devices': [d for d in devices if d.get('present', True)],
                 'timestamp': datetime.utcnow().isoformat() + 'Z'
@@ -728,8 +782,8 @@ class WebUI:
                             'sonde_type': sonde_type,
                             'sonde_serial': sonde_serial,
                             'decoder_mode': 'ka9q',
-                            'channelizer_active': len(active_streams),
-                            'channelizer_max': getattr(self.ka9q_receiver, 'max_channels', 0),
+                            'active_channels': len(active_streams),
+                            'max_channels': getattr(self.ka9q_receiver, 'max_channels', 0),
                         })
                     
                     # If no streams but receiver running, show waiting state
@@ -742,8 +796,8 @@ class WebUI:
                             'sonde_type': None,
                             'sonde_serial': None,
                             'decoder_mode': 'ka9q',
-                            'channelizer_active': 0,
-                            'channelizer_max': getattr(self.ka9q_receiver, 'max_channels', 0),
+                            'active_channels': 0,
+                            'max_channels': getattr(self.ka9q_receiver, 'max_channels', 0),
                         })
                 
                 # RTL-SDR mode: show device workers
@@ -756,7 +810,6 @@ class WebUI:
                         if freq_hz is not None:
                             freq_hz = freq_hz * 1e6  # API returns MHz, convert back to Hz
                         
-                        # Step 4: Include channelizer info
                         receiver_info = {
                             'device_id': ws['serial'],
                             'state': state,
@@ -765,10 +818,11 @@ class WebUI:
                             'sonde_type': ws['sonde_type'] or None,
                             'sonde_serial': ws.get('sonde_serial'),
                             'gain': ws.get('gain'),  # 0 = auto, else dB value
-                            'decoder_mode': ws.get('decoder_mode', 'legacy'),  # 'legacy' or 'channelizer'
-                            'channelizer_active': ws.get('channelizer_active', 0),  # Active channels
-                            'channelizer_max': ws.get('channelizer_max', 0),  # Max channels
+                            'decoder_mode': ws.get('decoder_mode', 'legacy'),  # 'owxrx', 'legacy' (Airspy), 'ka9q'
+                            'active_channels': ws.get('active_channels', 0),  # Active channels
+                            'max_channels': ws.get('max_channels', 0),  # Max channels
                             'sweep_enabled': ws.get('sweep_enabled', False),  # band-sweep active
+                            'dropped': ws.get('dropped'),  # owxrx sample buffers dropped since start
                         }
                         receivers.append(receiver_info)
                 
@@ -811,6 +865,7 @@ class WebUI:
                     self._today_frames = 0
                     self._today_frames_date = datetime.utcnow().strftime('%Y-%m-%d')
                     self.active_frequencies.clear()
+                self._save_ui_state(force=True)
 
                 self.logger.info("System statistics reset requested from Web UI")
                 return jsonify({'success': True})
@@ -884,6 +939,261 @@ class WebUI:
                     spec['receiver_name'] = f"Airspy {selected.split(':', 1)[1]}"
 
             return jsonify(spec)
+
+        @self.app.route('/api/sweep_learning')
+        def get_sweep_learning():
+            """2.0.18.005 band sweep mode per SDR; mode 'ai': learned channel
+            table, learning time left and the current focus plan."""
+            dm = self.decoder_manager
+            if dm is None or not hasattr(dm, 'get_sweep_learning'):
+                return jsonify({'sdrs': [], 'error': 'Only available with the owxrx receiver'})
+            try:
+                return jsonify(dm.get_sweep_learning())
+            except Exception as e:
+                self.logger.error(f'Sweep learning failed: {e}')
+                return jsonify({'sdrs': [], 'error': str(e)})
+
+        @self.app.route('/api/spectrum_history')
+        def get_spectrum_history():
+            """24 h band waterfall: rolling last 24 h, or ?day=YYYY-MM-DD (UTC);
+            ?since=<unix time> returns only newer lines."""
+            dm = self.decoder_manager
+            if dm is None or not hasattr(dm, 'get_spectrum_history'):
+                return jsonify({'enabled': False, 'times': [], 'markers': [], 'days': [],
+                                'error': 'Only available with the owxrx receiver (RTL-SDR / Airspy owxrx)'})
+            day = request.args.get('day', '').strip() or None
+            if day and not re.fullmatch(r'\d{4}-\d{2}-\d{2}', day):
+                return jsonify({'enabled': True, 'error': 'day must be YYYY-MM-DD'}), 400
+            try:
+                since = int(float(request.args.get('since', '0') or 0)) or None
+            except ValueError:
+                since = None
+            try:
+                return jsonify(dm.get_spectrum_history(day, since))
+            except Exception as e:
+                self.logger.error(f'Spectrum history failed: {e}')
+                return jsonify({'enabled': False, 'error': str(e), 'times': [], 'markers': [], 'days': []})
+
+        @self.app.route('/api/spectrum_history/save_png', methods=['POST'])
+        def save_spectrum_png():
+            """Save the shown waterfall (rolling or ?day) as PNG in data/waterfall."""
+            dm = self.decoder_manager
+            if dm is None or not hasattr(dm, 'save_spectrum_png'):
+                return jsonify({'success': False, 'error': 'Only available with the owxrx receiver'})
+            body = request.get_json(silent=True) or {}
+            day = (body.get('day') or '').strip() or None
+            range_db = body.get('range_db')       # colour range slider (2.0.16.037), kept for the daily PNG
+            if day and not re.fullmatch(r'\d{4}-\d{2}-\d{2}', day):
+                return jsonify({'success': False, 'error': 'day must be YYYY-MM-DD'}), 400
+            try:
+                name = dm.save_spectrum_png(day, range_db=range_db)
+                return jsonify({'success': True, 'file': name, 'url': f'/api/spectrum_history/png/{name}'})
+            except Exception as e:
+                self.logger.error(f'Waterfall PNG failed: {e}', exc_info=True)
+                return jsonify({'success': False, 'error': str(e)})
+
+        @self.app.route('/api/spectrum_history/png/<name>')
+        def get_spectrum_png(name):
+            dm = self.decoder_manager
+            if dm is None or not hasattr(dm, 'spectrum_history') or not re.fullmatch(r'waterfall_[\w\-]+\.png', name):
+                return jsonify({'error': 'not found'}), 404
+            return send_from_directory(dm.spectrum_history.png_dir, name, as_attachment=True)
+
+        @self.app.route('/api/spectrum_history/settings', methods=['POST'])
+        def set_spectrum_history_settings():
+            dm = self.decoder_manager
+            if dm is None or not hasattr(dm, 'set_spectrum_autosave'):
+                return jsonify({'success': False, 'error': 'Only available with the owxrx receiver'})
+            data = request.get_json(silent=True) or {}
+            if 'autosave_png' in data:
+                dm.set_spectrum_autosave(bool(data['autosave_png']))
+                self.logger.info(f"Waterfall daily PNG autosave {'on' if data['autosave_png'] else 'off'}")
+            return jsonify({'success': True})
+
+        @self.app.route('/api/events')
+        def get_events():
+            """Operator events (service, sondes, manual frequency, waterfall); ?since_id="""
+            try:
+                since = int(request.args.get('since_id', '0') or 0)
+            except ValueError:
+                since = 0
+            return jsonify(get_event_log(self.config).list(since))
+
+        @self.app.route('/api/events/clear', methods=['POST'])
+        def clear_events():
+            get_event_log(self.config).clear()
+            return jsonify({'success': True})
+
+        @self.app.route('/api/events/export')
+        def export_events():
+            stamp = datetime.utcnow().strftime('%Y%m%d-%H%M')
+            return Response(get_event_log(self.config).export_csv(), mimetype='text/csv',
+                            headers={'Content-Disposition': f'attachment; filename=openwxsdr_events_{stamp}.csv'})
+
+        # --- unidentified sonde detection mode (flight analysis, signals) ---
+        @self.app.route('/api/analysis/tracks')
+        def analysis_tracks():
+            """Analysed flights; ?days=7&all=1 (default: flagged only)."""
+            a = get_analysis(self.config)
+            try:
+                days = float(request.args.get('days', '7') or 0) or None
+            except ValueError:
+                days = 7
+            only = request.args.get('all', '0') not in ('1', 'true')
+            return jsonify({'tracks': a.list_tracks(days, only), 'job': a.job,
+                            'enabled': a.enabled, 'campaigns': len(a.campaigns()),
+                            'campaigns_file': os.path.relpath(a.campaigns_file)})
+
+        @self.app.route('/api/analysis/rescan', methods=['POST'])
+        def analysis_rescan():
+            """Re-analyse the sonde logs in the background; {days} optional."""
+            body = request.get_json(silent=True) or {}
+            try:
+                days = float(body.get('days') or 0) or None
+            except (TypeError, ValueError):
+                days = None
+            ok = get_analysis(self.config).rescan(days)
+            return jsonify({'success': ok, 'message': '' if ok else 'already running'})
+
+        @self.app.route('/api/analysis/confirm', methods=['POST'])
+        def analysis_confirm():
+            """Operator verdict: {key: track id or serial, status: confirmed|rejected|unconfirmed, note}."""
+            body = request.get_json(silent=True) or {}
+            ok = get_analysis(self.config).confirm(str(body.get('key') or ''), str(body.get('status') or ''),
+                                                   str(body.get('note') or ''))
+            return jsonify({'success': ok}), (200 if ok else 400)
+
+        # --- SIGINT RX reports (2.0.16.019) ---
+        @self.app.route('/api/sigint/reports')
+        def sigint_reports():
+            """Report list, schedule (sigint_report / sigint_report_interval) and job state."""
+            return jsonify(_json_safe(self._report_service().status()))
+
+        @self.app.route('/api/sigint/reports/generate', methods=['POST'])
+        def sigint_report_generate():
+            """Manual report now; {interval: 24|48|72|weekly} (default: configured)."""
+            if not (self._sigint_enabled() or self._report_service().enabled):
+                return jsonify({'success': False, 'error': 'sigint_enable is off'}), 403
+            body = request.get_json(silent=True) or {}
+            ok = self._report_service().generate_async(body.get('interval'))
+            return jsonify({'success': ok, 'message': '' if ok else 'a report is being generated'})
+
+        @self.app.route('/sigint/report/<name>')
+        def sigint_report_file(name):
+            """One report (HTML inline, ?download=1 as attachment) or its .json."""
+            path = self._report_service().path_of(name)
+            if not path:
+                return jsonify({'error': 'not found'}), 404
+            return send_file(path, as_attachment=request.args.get('download') == '1', download_name=name)
+
+        @self.app.route('/api/analysis/signals')
+        def analysis_signals():
+            """Unexplained signals (undecoded owxrx channels, waterfall); ?days=1"""
+            try:
+                days = float(request.args.get('days', '1') or 0) or None
+            except ValueError:
+                days = 1
+            return jsonify(get_analysis(self.config).list_signals(days))
+
+        @self.app.route('/api/analysis/signal_spectrum')
+        def analysis_signal_spectrum():
+            """Spectrum popup of one signal (2.0.16.015): ?freq_hz=&first=&last=
+            -> band history excerpt, live zoom of the SDRs that see it, IQ recordings of it."""
+            from ..analysis.signal_spectrum import history_excerpt, live_zoom, recordings_near
+            try:
+                freq = float(request.args.get('freq_hz') or 0)
+                last = float(request.args.get('last') or time.time())
+                first = float(request.args.get('first') or last - 3600)
+            except ValueError:
+                return jsonify({'error': 'bad parameters'}), 400
+            if not 400e6 <= freq <= 410e6:
+                return jsonify({'error': 'frequency out of range'}), 400
+            dm = self.decoder_manager
+            hist = getattr(dm, 'spectrum_history', None)
+            iq = get_analysis(self.config).iq
+            return jsonify({
+                'freq_hz': freq, 'first': first, 'last': last,
+                'history': history_excerpt(hist, freq, first, last),
+                'live': live_zoom(getattr(dm, '_workers', None), freq),
+                'recordings': recordings_near(iq.recordings(), freq, first, last) if iq.enabled else [],
+            })
+
+        @self.app.route('/api/iq/spectrum/<name>')
+        def iq_spectrum_route(name):
+            """Spectrum, spectrogram and FM discriminator spectrum of a recording (cached)."""
+            from ..analysis.signal_spectrum import iq_spectrum
+            if not re.fullmatch(r'[\w\-.]+', name) or '..' in name:
+                return jsonify({'error': 'bad name'}), 400
+            try:
+                res = iq_spectrum(get_analysis(self.config).iq.dir, name)
+            except Exception as e:
+                return jsonify({'error': f'spectrum failed: {e}'}), 500
+            return jsonify(res), (404 if res.get('error') == 'recording not found' else 200)
+
+        # --- IQ preservation (unidentified sonde detection, phase 2) ---
+        @self.app.route('/api/iq/recordings')
+        def iq_recordings():
+            iq = get_analysis(self.config).iq
+            dm = self.decoder_manager
+            return jsonify({'enabled': iq.enabled, 'owxrx_ok': bool(getattr(dm, 'owxrx_has_iq', False)),
+                            'pre_s': iq.pre_s, 'auto_undecoded_s': iq.cfg.get('auto_undecoded_s'),
+                            'max_disk_mb': iq.cfg.get('max_disk_mb'), 'recordings': iq.recordings()[:500]})
+
+        @self.app.route('/api/iq/file/<name>/<kind>')
+        def iq_file(name, kind):
+            ext = {'data': '.sigmf-data', 'meta': '.sigmf-meta', 'frames': '.frames.jsonl'}.get(kind)
+            if not ext or not re.fullmatch(r'[\w\-.]+', name) or '..' in name:
+                return jsonify({'error': 'bad name'}), 400
+            iq = get_analysis(self.config).iq
+            if not os.path.exists(os.path.join(iq.dir, name + ext)):
+                return jsonify({'error': 'not found'}), 404
+            return send_from_directory(iq.dir, name + ext, as_attachment=True)
+
+        @self.app.route('/api/iq/record', methods=['POST'])
+        def iq_record():
+            """Operator trigger: {freq_mhz, seconds} - the channel there keeps its IQ (with the ring before)."""
+            body = request.get_json(silent=True) or {}
+            try:
+                f = float(body.get('freq_mhz') or 0)
+                secs = float(body.get('seconds') or 300)
+            except (TypeError, ValueError):
+                return jsonify({'success': False, 'message': 'bad frequency'}), 400
+            hz = f * 1e6 if f < 1e4 else f
+            ok = get_analysis(self.config).iq.record(hz, secs, 'operator')
+            return jsonify({'success': ok, 'message': '' if ok else
+                            'no open owxrx channel within 15 kHz (or IQ preservation off / owxrx not rebuilt)'})
+
+        @self.app.route('/api/iq/replay/<name>', methods=['GET', 'POST'])
+        def iq_replay(name):
+            """POST: decode the recording again with owxrx (background); GET: result / state."""
+            if not re.fullmatch(r'[\w\-.]+', name) or '..' in name:
+                return jsonify({'success': False, 'message': 'bad name'}), 400
+            iq = get_analysis(self.config).iq
+            if request.method == 'POST':
+                from ..sdr.owx_engine import find_owxrx
+                return jsonify(iq.replay_async(name, find_owxrx(self.config)))
+            return jsonify(iq.replay_status(name))
+
+        @self.app.route('/api/iq/audio/<name>')
+        def iq_audio(name):
+            """FM-demodulated audio of a recording (WAV, 16 kHz, first 10 min)."""
+            if not re.fullmatch(r'[\w\-.]+', name) or '..' in name:
+                return jsonify({'error': 'bad name'}), 400
+            try:
+                path = get_analysis(self.config).iq.audio_path(name)
+            except Exception as e:
+                self.logger.warning(f'IQ audio {name}: {e}')
+                return jsonify({'error': f'audio failed: {e}'}), 500
+            if not path:
+                return jsonify({'error': 'not found'}), 404
+            return send_file(path, mimetype='audio/wav', conditional=True,
+                             as_attachment=request.args.get('download') == '1', download_name=name + '.wav')
+
+        @self.app.route('/api/iq/keep', methods=['POST'])
+        def iq_keep():
+            body = request.get_json(silent=True) or {}
+            ok = get_analysis(self.config).iq.set_keep(str(body.get('name') or ''), bool(body.get('keep')))
+            return jsonify({'success': ok}), (200 if ok else 400)
 
         @self.app.route('/api/runtime_config')
         def get_runtime_config():
@@ -976,7 +1286,7 @@ class WebUI:
                 
                 if not self.decoder_manager:
                     self.logger.error("Decoder manager not available")
-                    return jsonify({'success': False, 'error': 'Manual decoder start only available in RTL-SDR mode (not flux242/KA9Q)'})
+                    return jsonify({'success': False, 'error': 'Manual decoder start is not available for KA9Q'})
                 
                 # RTLSDRDeviceManager supports optional device targeting
                 if hasattr(self.decoder_manager, 'start_manual_decoder_on'):
@@ -993,6 +1303,8 @@ class WebUI:
                 else:
                     success = self.decoder_manager.start_manual_decoder(frequency, sonde_type)
                 
+                get_event_log(self.config).manual_frequency(frequency, sonde_type, device_serial or '',
+                                                            bool(success), duration_minutes)
                 if success:
                     duration_label = 'infinite' if duration_minutes == 0 else f'{duration_minutes} minute{"s" if duration_minutes != 1 else ""}'
                     self.logger.info(f"Decoder started for {frequency/1e6:.3f} MHz ({duration_label})")
@@ -1070,7 +1382,7 @@ class WebUI:
                 data = request.get_json()
                 sdr_type = data.get('sdr_type')
                 
-                if sdr_type not in ['rtlsdr', 'flux242', 'ka9q', 'airspy']:
+                if sdr_type not in ['rtlsdr', 'ka9q', 'airspy']:
                     return jsonify({'success': False, 'error': 'Invalid SDR type'})
                 
                 # Read current config
@@ -1087,16 +1399,9 @@ class WebUI:
                 with open(config_path, 'w', encoding='utf-8') as f:
                     f.write(config_text)
                 
-                # Restart service in background
-                def restart_service():
-                    import time
-                    time.sleep(1)
-                    try:
-                        subprocess.run(['sudo', 'systemctl', 'restart', 'openwxsdr'], check=False)
-                    except:
-                        pass
-                
-                threading.Thread(target=restart_service, daemon=True).start()
+                # Restart service in background (systemd on Linux, the
+                # launcher on Windows)
+                host_service_control('restart', delay=1.0)
                 
                 return jsonify({'success': True, 'message': 'Config updated, restarting service'})
             except Exception as e:
@@ -1370,6 +1675,56 @@ class WebUI:
                 self.logger.error(f"Error saving config sections: {e}")
                 return jsonify({'success': False, 'error': str(e)})
 
+        @self.app.route('/api/config_raw', methods=['GET'])
+        def get_config_raw():
+            """config.yaml as text for the 'Edit config.yaml' editor (System menu)."""
+            if not self.enable_config:
+                return jsonify({'success': False, 'error': 'Configuration disabled (webui.enable_config)'}), 403
+            try:
+                with open('config.yaml', 'r', encoding='utf-8') as f:
+                    text = f.read()
+                return jsonify({'success': True, 'text': text, 'path': os.path.abspath('config.yaml')})
+            except Exception as e:
+                self.logger.error(f"Error reading config.yaml: {e}")
+                return jsonify({'success': False, 'error': str(e)})
+
+        @self.app.route('/api/config_raw', methods=['POST'])
+        def save_config_raw():
+            """Write config.yaml from the editor. The text must parse as a YAML
+            mapping (else nothing is written); config.yaml.bak keeps the old file.
+            Takes effect after a service restart."""
+            if not self.enable_config:
+                return jsonify({'success': False, 'error': 'Configuration disabled (webui.enable_config)'}), 403
+            try:
+                import yaml
+                data = request.get_json() or {}
+                text = data.get('text')
+                if not isinstance(text, str) or not text.strip():
+                    return jsonify({'success': False, 'error': 'No config text'})
+                text = text.replace('\r\n', '\n')
+                try:
+                    parsed = yaml.safe_load(text)
+                except yaml.YAMLError as e:
+                    mark = getattr(e, 'problem_mark', None)
+                    where = f' (line {mark.line + 1}, column {mark.column + 1})' if mark is not None else ''
+                    problem = getattr(e, 'problem', None) or str(e)
+                    return jsonify({'success': False, 'error': f'YAML error{where}: {problem}',
+                                    'line': (mark.line + 1) if mark is not None else None})
+                if not isinstance(parsed, dict):
+                    return jsonify({'success': False, 'error': 'config.yaml must be a mapping (key: value at the top level)'})
+                config_path = 'config.yaml'
+                if os.path.isfile(config_path):
+                    shutil.copy2(config_path, config_path + '.bak')
+                tmp = config_path + '.tmp'
+                with open(tmp, 'w', encoding='utf-8', newline='\n') as f:
+                    f.write(text)
+                os.replace(tmp, config_path)
+                self.logger.info('config.yaml saved from the editor (backup config.yaml.bak)')
+                return jsonify({'success': True, 'backup': config_path + '.bak'})
+            except Exception as e:
+                self.logger.error(f"Error writing config.yaml: {e}")
+                return jsonify({'success': False, 'error': str(e)})
+
         @self.app.route('/api/preview_import_api', methods=['POST'])
         def preview_import_api():
             """Preview available sondes using Import API settings (no config save)."""
@@ -1408,9 +1763,22 @@ class WebUI:
                 self.logger.error(f"Error previewing Import API: {e}")
                 return jsonify({'success': False, 'error': str(e)})
 
-        @self.app.route('/api/kindle/dashboard_touch.png')
-        def get_kindle_dashboard_touch():
-            """Generate Kindle Touch dashboard image (600x800 grayscale PNG)."""
+        def _kindle_missing_pillow():
+            """503 with a clear hint when Pillow is not installed."""
+            try:
+                import PIL  # noqa: F401
+                return None
+            except ImportError:
+                msg = ("Kindle view needs Pillow: run 'venv/bin/pip install Pillow' "
+                       "in the OpenWXSDR folder, then restart the service")
+                self.logger.error(msg)
+                return Response(msg, status=503, mimetype='text/plain')
+
+        def _kindle_dashboard(device_type):
+            """Kindle dashboard PNG: Touch 600x800, Paperwhite 758x1024 grayscale."""
+            missing = _kindle_missing_pillow()
+            if missing:
+                return missing
             try:
                 # Test imports first
                 try:
@@ -1459,7 +1827,7 @@ class WebUI:
                 # Generate image
                 try:
                     image_bytes = generate_dashboard_image(
-                        device_type='touch',
+                        device_type=device_type,
                         station_name=station_name,
                         receivers=receivers,
                         sondes=sondes,
@@ -1473,212 +1841,239 @@ class WebUI:
                 return Response(image_bytes, mimetype='image/png')
                 
             except Exception as e:
-                self.logger.error(f"Error generating Kindle Touch dashboard: {e}", exc_info=True)
+                self.logger.error(f"Error generating Kindle {device_type} dashboard: {e}", exc_info=True)
                 return Response(f"Error: {e}", status=500)
+
+        @self.app.route('/api/kindle/dashboard_touch.png')
+        def get_kindle_dashboard_touch():
+            return _kindle_dashboard('touch')
 
         @self.app.route('/api/kindle/dashboard_pw.png')
         def get_kindle_dashboard_paperwhite():
-            """Generate Kindle Paperwhite dashboard image (758x1024 grayscale PNG)."""
+            return _kindle_dashboard('paperwhite')
+
+        def _kindle_receiver_detail(receiver_id, device_type):
+            """Kindle detail PNG for one receiver."""
+            missing = _kindle_missing_pillow()
+            if missing:
+                return missing
             try:
-                # Test imports first
-                try:
-                    from ..kindle.dashboard_generator import generate_dashboard_image
-                except ImportError as ie:
-                    self.logger.error(f"Failed to import dashboard_generator: {ie}", exc_info=True)
-                    return Response(f"Import error: {ie}", status=500)
+                from ..kindle.dashboard_generator import generate_receiver_detail_image
                 
-                # Gather receiver status
+                # Get receiver status
                 try:
                     receivers = self._get_receiver_status()
-                    self.logger.info(f"Kindle dashboard: Got {len(receivers)} receivers")
+                    receiver = None
+                    for rx in receivers:
+                        if rx.get('device_id') == receiver_id:
+                            receiver = rx
+                            break
+                    
+                    if not receiver:
+                        return Response(f"Receiver {receiver_id} not found", status=404)
+                    
+                    # Ensure spectrum data is included
+                    if receiver.get('state') == 'SCANNING' and not receiver.get('spectrum'):
+                        if hasattr(self.decoder_manager, 'get_spectrum_for_receiver'):
+                            try:
+                                spectrum = self.decoder_manager.get_spectrum_for_receiver(f"rtlsdr:{receiver_id}")
+                                if spectrum:
+                                    receiver['spectrum'] = spectrum
+                            except Exception as e:
+                                self.logger.debug(f"Could not get spectrum for {receiver_id}: {e}")
+                    
                 except Exception as e:
                     self.logger.error(f"Error getting receiver status: {e}", exc_info=True)
-                    receivers = []
+                    return Response(f"Error getting receiver status: {e}", status=500)
                 
-                # Gather active sondes
-                try:
-                    sondes = self._get_active_sondes_for_dashboard()
-                    self.logger.info(f"Kindle dashboard: Got {len(sondes)} sondes")
-                except Exception as e:
-                    self.logger.error(f"Error getting sondes: {e}", exc_info=True)
-                    sondes = []
-                
-                # Match sondes to receivers (add sonde_serial to decoding receivers)
-                for rx in receivers:
-                    if rx.get('state') == 'DECODING':
-                        freq_hz = rx.get('frequency')
+                # Get sonde if decoding
+                sonde = None
+                telemetry_history = None
+                if receiver.get('state') == 'DECODING':
+                    try:
+                        sondes = self._get_active_sondes_for_dashboard()
+                        # Find sonde on this receiver's frequency
+                        freq_hz = receiver.get('frequency')
                         if freq_hz:
                             for s in sondes:
                                 if abs(s.get('frequency', 0) - freq_hz) < 50000:  # 50 kHz tolerance
-                                    rx['sonde_serial'] = s.get('serial', '')
+                                    sonde = s
+                                    # Get telemetry history for this sonde
+                                    serial = s.get('serial')
+                                    if serial:
+                                        telemetry_history = self._sonde_history(serial, 100)
                                     break
+                    except Exception as e:
+                        self.logger.error(f"Error getting sonde: {e}", exc_info=True)
                 
-                # Gather system info
+                # Get system info
                 try:
                     system_info = self._get_system_info()
                 except Exception as e:
                     self.logger.error(f"Error getting system info: {e}", exc_info=True)
                     system_info = {'uptime_seconds': 0, 'cpu_percent': 0, 'memory_percent': 0}
                 
-                # Get station callsign from config
+                # Get station name
                 station_callsign = self.config.get('station', {}).get('callsign', 'OpenWXSDR')
                 station_name = f"OpenWX ● SDR - {station_callsign} Gateway"
                 
                 # Generate image
                 try:
-                    image_bytes = generate_dashboard_image(
-                        device_type='paperwhite',
+                    image_bytes = generate_receiver_detail_image(
+                        device_type=device_type,
                         station_name=station_name,
-                        receivers=receivers,
-                        sondes=sondes,
+                        receiver=receiver,
+                        sonde=sonde,
                         system_info=system_info,
-                        version=__version__
+                        version=__version__,
+                        telemetry_history=telemetry_history
                     )
                 except Exception as e:
-                    self.logger.error(f"Error in generate_dashboard_image: {e}", exc_info=True)
+                    self.logger.error(f"Error generating receiver detail: {e}", exc_info=True)
                     return Response(f"Image generation error: {e}", status=500)
                 
                 return Response(image_bytes, mimetype='image/png')
                 
             except Exception as e:
-                self.logger.error(f"Error generating Kindle Paperwhite dashboard: {e}", exc_info=True)
+                self.logger.error(f"Error generating receiver detail: {e}", exc_info=True)
                 return Response(f"Error: {e}", status=500)
 
         @self.app.route('/api/kindle/receiver/<receiver_id>/touch.png')
         def get_kindle_receiver_detail_touch(receiver_id):
-            """Generate detailed Kindle Touch dashboard for a specific receiver."""
-            try:
-                from ..kindle.dashboard_generator import generate_receiver_detail_image
-                
-                # Get receiver status
-                try:
-                    receivers = self._get_receiver_status()
-                    receiver = None
-                    for rx in receivers:
-                        if rx.get('device_id') == receiver_id:
-                            receiver = rx
-                            break
-                    
-                    if not receiver:
-                        return Response(f"Receiver {receiver_id} not found", status=404)
-                    
-                    # Ensure spectrum data is included
-                    if receiver.get('state') == 'SCANNING' and not receiver.get('spectrum'):
-                        if hasattr(self.decoder_manager, 'get_spectrum_for_receiver'):
-                            try:
-                                spectrum = self.decoder_manager.get_spectrum_for_receiver(f"rtlsdr:{receiver_id}")
-                                if spectrum:
-                                    receiver['spectrum'] = spectrum
-                            except Exception as e:
-                                self.logger.debug(f"Could not get spectrum for {receiver_id}: {e}")
-                    
-                except Exception as e:
-                    self.logger.error(f"Error getting receiver status: {e}", exc_info=True)
-                    return Response(f"Error getting receiver status: {e}", status=500)
-                
-                # Get sonde if decoding
-                sonde = None
-                telemetry_history = None
-                if receiver.get('state') == 'DECODING':
-                    try:
-                        sondes = self._get_active_sondes_for_dashboard()
-                        # Find sonde on this receiver's frequency
-                        freq_hz = receiver.get('frequency')
-                        if freq_hz:
-                            for s in sondes:
-                                if abs(s.get('frequency', 0) - freq_hz) < 50000:  # 50 kHz tolerance
-                                    sonde = s
-                                    # Get telemetry history for this sonde
-                                    serial = s.get('serial')
-                                    if serial and serial in self.sondes:
-                                        telemetry_history = self.sondes[serial][-100:]  # Last 100 points
-                                    break
-                    except Exception as e:
-                        self.logger.error(f"Error getting sonde: {e}", exc_info=True)
-                
-                # Get system info
-                try:
-                    system_info = self._get_system_info()
-                except Exception as e:
-                    self.logger.error(f"Error getting system info: {e}", exc_info=True)
-                    system_info = {'uptime_seconds': 0, 'cpu_percent': 0, 'memory_percent': 0}
-                
-                # Get station name
-                station_callsign = self.config.get('station', {}).get('callsign', 'OpenWXSDR')
-                station_name = f"OpenWX ● SDR - {station_callsign} Gateway"
-                
-                # Generate image
-                try:
-                    image_bytes = generate_receiver_detail_image(
-                        device_type='touch',
-                        station_name=station_name,
-                        receiver=receiver,
-                        sonde=sonde,
-                        system_info=system_info,
-                        version=__version__,
-                        telemetry_history=telemetry_history
-                    )
-                except Exception as e:
-                    self.logger.error(f"Error generating receiver detail: {e}", exc_info=True)
-                    return Response(f"Image generation error: {e}", status=500)
-                
-                return Response(image_bytes, mimetype='image/png')
-                
-            except Exception as e:
-                self.logger.error(f"Error generating receiver detail: {e}", exc_info=True)
-                return Response(f"Error: {e}", status=500)
+            return _kindle_receiver_detail(receiver_id, 'touch')
 
         @self.app.route('/api/kindle/receiver/<receiver_id>/pw.png')
         def get_kindle_receiver_detail_paperwhite(receiver_id):
-            """Generate detailed Kindle Paperwhite dashboard for a specific receiver."""
+            return _kindle_receiver_detail(receiver_id, 'paperwhite')
+
+        def _kindle_sonde_detail(sonde_serial, device_type):
+            """Kindle detail PNG for one sonde."""
+            missing = _kindle_missing_pillow()
+            if missing:
+                return missing
             try:
                 from ..kindle.dashboard_generator import generate_receiver_detail_image
                 
-                # Get receiver status
+                # Get sonde by serial
+                sonde = None
                 try:
-                    receivers = self._get_receiver_status()
-                    receiver = None
-                    for rx in receivers:
-                        if rx.get('device_id') == receiver_id:
-                            receiver = rx
+                    # First try active sondes
+                    sondes = self._get_active_sondes_for_dashboard()
+                    for s in sondes:
+                        if s.get('serial') == sonde_serial:
+                            sonde = s
                             break
                     
-                    if not receiver:
-                        return Response(f"Receiver {receiver_id} not found", status=404)
+                    # If not in active sondes, try to construct from historical data in memory
+                    recent = self._sonde_history(sonde_serial, 60)
+                    if not sonde and recent:
+                        # Get last telemetry point (None fields: last value set)
+                        last_telem = recent[-1]
+                        good = lambda k, d=0: self._kindle_last_good(recent, k, d)
+                        freq = last_telem.get('frequency') or 0
+                        
+                        # Construct sonde dict from historical data
+                        sonde = {
+                            'serial': sonde_serial,
+                            'type': last_telem.get('type', 'Unknown'),
+                            'frequency': freq * 1e6 if freq < 1000 else freq,
+                            'latitude': good('lat'),
+                            'longitude': good('lon'),
+                            'altitude': good('alt'),
+                            'velocity_h': good('vel_h'),
+                            'velocity_v': good('vel_v'),
+                            'heading': good('heading'),
+                            'rssi': good('rssi'),
+                            'snr': good('snr'),
+                            'sats': good('sats'),
+                            'battery': good('batt'),
+                            'frame': last_telem.get('frame', 0),
+                            'last_update': time.time(),  # Current time as fallback
+                        }
+                        self.logger.info(f"Kindle view: Using in-memory historical data for sonde {sonde_serial}")
                     
-                    # Ensure spectrum data is included
-                    if receiver.get('state') == 'SCANNING' and not receiver.get('spectrum'):
-                        if hasattr(self.decoder_manager, 'get_spectrum_for_receiver'):
-                            try:
-                                spectrum = self.decoder_manager.get_spectrum_for_receiver(f"rtlsdr:{receiver_id}")
-                                if spectrum:
-                                    receiver['spectrum'] = spectrum
-                            except Exception as e:
-                                self.logger.debug(f"Could not get spectrum for {receiver_id}: {e}")
+                    # If still not found, try loading from log files
+                    if not sonde:
+                        sonde = self._load_sonde_from_logs(sonde_serial)
+                    
+                    if not sonde:
+                        return Response(f"Sonde {sonde_serial} not found (not active, not in memory, no log files)", status=404)
                     
                 except Exception as e:
-                    self.logger.error(f"Error getting receiver status: {e}", exc_info=True)
-                    return Response(f"Error getting receiver status: {e}", status=500)
+                    self.logger.error(f"Error getting sonde: {e}", exc_info=True)
+                    return Response(f"Error getting sonde: {e}", status=500)
                 
-                # Get sonde if decoding
-                sonde = None
+                # Find receiver decoding this sonde
+                receiver = None
+                try:
+                    receivers = self._get_receiver_status()
+                    sonde_freq = sonde.get('frequency') or 0
+                    for rx in receivers:
+                        if rx.get('state') == 'DECODING':
+                            rx_freq = rx.get('frequency') or 0
+                            if abs(sonde_freq - rx_freq) < 50000:  # 50 kHz tolerance
+                                receiver = rx
+                                receiver['sonde_serial'] = sonde_serial
+                                break
+                    
+                    # If no receiver found, create a minimal one
+                    if not receiver:
+                        receiver = {
+                            'device_id': 'Unknown',
+                            'state': 'DECODING',
+                            'frequency': sonde_freq,
+                            'freq_label': f"{sonde_freq/1e6:.3f} MHz",
+                            'sonde_type': sonde.get('type', 'Unknown'),
+                            'sonde_serial': sonde_serial
+                        }
+                except Exception as e:
+                    self.logger.error(f"Error getting receivers: {e}", exc_info=True)
+                    # Create minimal receiver
+                    receiver = {
+                        'device_id': 'Unknown',
+                        'state': 'DECODING',
+                        'frequency': sonde.get('frequency', 0),
+                        'freq_label': f"{sonde.get('frequency', 0)/1e6:.3f} MHz",
+                        'sonde_type': sonde.get('type', 'Unknown'),
+                        'sonde_serial': sonde_serial
+                    }
+                
+                # Get telemetry history for this sonde
                 telemetry_history = None
-                if receiver.get('state') == 'DECODING':
-                    try:
-                        sondes = self._get_active_sondes_for_dashboard()
-                        # Find sonde on this receiver's frequency
-                        freq_hz = receiver.get('frequency')
-                        if freq_hz:
-                            for s in sondes:
-                                if abs(s.get('frequency', 0) - freq_hz) < 50000:  # 50 kHz tolerance
-                                    sonde = s
-                                    # Get telemetry history for this sonde
-                                    serial = s.get('serial')
-                                    if serial and serial in self.sondes:
-                                        telemetry_history = self.sondes[serial][-100:]  # Last 100 points
-                                    break
-                    except Exception as e:
-                        self.logger.error(f"Error getting sonde: {e}", exc_info=True)
+                log_receiver_name = None
+                recent = self._sonde_history(sonde_serial, 100)
+                if recent:
+                    telemetry_history = recent
+                elif sonde and sonde.get('serial') == sonde_serial:
+                    # If sonde was loaded from log files, load full history too
+                    log_dir = 'data/logs'
+                    if os.path.exists(log_dir):
+                        sonde_logs = []
+                        for fname in os.listdir(log_dir):
+                            if fname.startswith(f"{sonde_serial}-") and fname.endswith('.log'):
+                                sonde_logs.append(os.path.join(log_dir, fname))
+                        if sonde_logs:
+                            logfile = sorted(sonde_logs)[-1]
+                            telemetry_history = self._load_history_from_log(logfile, sonde_serial, sonde.get('type', 'Unknown'))
+                            # Try to extract receiver name from log header
+                            try:
+                                with open(logfile, 'r', encoding='utf-8', errors='ignore') as f:
+                                    for line in f:
+                                        if line.startswith('Receiver:'):
+                                            log_receiver_name = line.split(':', 1)[1].strip()
+                                            break
+                                        # Stop after first few lines (header only)
+                                        if line.startswith('==='):
+                                            break
+                            except Exception:
+                                pass
+                            if telemetry_history:
+                                self.logger.info(f"Loaded {len(telemetry_history)} history points from log for Kindle view")
+                
+                # Update receiver device_id from log if found (prioritize log receiver name for historical sondes)
+                if log_receiver_name:
+                    receiver['device_id'] = log_receiver_name
+                    self.logger.info(f"Updated receiver device_id to {log_receiver_name} from log file")
                 
                 # Get system info
                 try:
@@ -1694,7 +2089,7 @@ class WebUI:
                 # Generate image
                 try:
                     image_bytes = generate_receiver_detail_image(
-                        device_type='paperwhite',
+                        device_type=device_type,
                         station_name=station_name,
                         receiver=receiver,
                         sonde=sonde,
@@ -1703,324 +2098,22 @@ class WebUI:
                         telemetry_history=telemetry_history
                     )
                 except Exception as e:
-                    self.logger.error(f"Error generating receiver detail: {e}", exc_info=True)
+                    self.logger.error(f"Error generating sonde detail: {e}", exc_info=True)
                     return Response(f"Image generation error: {e}", status=500)
                 
                 return Response(image_bytes, mimetype='image/png')
                 
             except Exception as e:
-                self.logger.error(f"Error generating receiver detail: {e}", exc_info=True)
+                self.logger.error(f"Error generating sonde detail: {e}", exc_info=True)
                 return Response(f"Error: {e}", status=500)
 
         @self.app.route('/api/kindle/sonde/<sonde_serial>/touch.png')
         def get_kindle_sonde_detail_touch(sonde_serial):
-            """Generate detailed Kindle Touch dashboard for a specific sonde."""
-            try:
-                from ..kindle.dashboard_generator import generate_receiver_detail_image
-                
-                # Get sonde by serial
-                sonde = None
-                try:
-                    # First try active sondes
-                    sondes = self._get_active_sondes_for_dashboard()
-                    for s in sondes:
-                        if s.get('serial') == sonde_serial:
-                            sonde = s
-                            break
-                    
-                    # If not in active sondes, try to construct from historical data in memory
-                    if not sonde and sonde_serial in self.sondes and len(self.sondes[sonde_serial]) > 0:
-                        # Get last telemetry point
-                        last_telem = self.sondes[sonde_serial][-1]
-                        
-                        # Construct sonde dict from historical data
-                        sonde = {
-                            'serial': sonde_serial,
-                            'type': last_telem.get('type', 'Unknown'),
-                            'frequency': last_telem.get('frequency', 0) * 1e6 if last_telem.get('frequency', 0) < 1000 else last_telem.get('frequency', 0),
-                            'latitude': last_telem.get('lat', 0),
-                            'longitude': last_telem.get('lon', 0),
-                            'altitude': last_telem.get('alt', 0),
-                            'velocity_h': last_telem.get('vel_h', 0),
-                            'velocity_v': last_telem.get('vel_v', 0),
-                            'heading': last_telem.get('heading', 0),
-                            'rssi': last_telem.get('rssi', 0),
-                            'snr': last_telem.get('snr', 0),
-                            'sats': last_telem.get('sats', 0),
-                            'battery': last_telem.get('batt', 0),
-                            'frame': last_telem.get('frame', 0),
-                            'last_update': time.time(),  # Current time as fallback
-                        }
-                        self.logger.info(f"Kindle view: Using in-memory historical data for sonde {sonde_serial}")
-                    
-                    # If still not found, try loading from log files
-                    if not sonde:
-                        sonde = self._load_sonde_from_logs(sonde_serial)
-                    
-                    if not sonde:
-                        return Response(f"Sonde {sonde_serial} not found (not active, not in memory, no log files)", status=404)
-                    
-                except Exception as e:
-                    self.logger.error(f"Error getting sonde: {e}", exc_info=True)
-                    return Response(f"Error getting sonde: {e}", status=500)
-                
-                # Find receiver decoding this sonde
-                receiver = None
-                try:
-                    receivers = self._get_receiver_status()
-                    sonde_freq = sonde.get('frequency', 0)
-                    for rx in receivers:
-                        if rx.get('state') == 'DECODING':
-                            rx_freq = rx.get('frequency', 0)
-                            if abs(sonde_freq - rx_freq) < 50000:  # 50 kHz tolerance
-                                receiver = rx
-                                receiver['sonde_serial'] = sonde_serial
-                                break
-                    
-                    # If no receiver found, create a minimal one
-                    if not receiver:
-                        receiver = {
-                            'device_id': 'Unknown',
-                            'state': 'DECODING',
-                            'frequency': sonde_freq,
-                            'freq_label': f"{sonde_freq/1e6:.3f} MHz",
-                            'sonde_type': sonde.get('type', 'Unknown'),
-                            'sonde_serial': sonde_serial
-                        }
-                except Exception as e:
-                    self.logger.error(f"Error getting receivers: {e}", exc_info=True)
-                    # Create minimal receiver
-                    receiver = {
-                        'device_id': 'Unknown',
-                        'state': 'DECODING',
-                        'frequency': sonde.get('frequency', 0),
-                        'freq_label': f"{sonde.get('frequency', 0)/1e6:.3f} MHz",
-                        'sonde_type': sonde.get('type', 'Unknown'),
-                        'sonde_serial': sonde_serial
-                    }
-                
-                # Get telemetry history for this sonde
-                telemetry_history = None
-                log_receiver_name = None
-                if sonde_serial in self.sondes and len(self.sondes[sonde_serial]) > 0:
-                    telemetry_history = self.sondes[sonde_serial][-100:]  # Last 100 points
-                elif sonde and sonde.get('serial') == sonde_serial:
-                    # If sonde was loaded from log files, load full history too
-                    log_dir = 'data/logs'
-                    if os.path.exists(log_dir):
-                        sonde_logs = []
-                        for fname in os.listdir(log_dir):
-                            if fname.startswith(f"{sonde_serial}-") and fname.endswith('.log'):
-                                sonde_logs.append(os.path.join(log_dir, fname))
-                        if sonde_logs:
-                            logfile = sorted(sonde_logs)[-1]
-                            telemetry_history = self._load_history_from_log(logfile, sonde_serial, sonde.get('type', 'Unknown'))
-                            # Try to extract receiver name from log header
-                            try:
-                                with open(logfile, 'r', encoding='utf-8', errors='ignore') as f:
-                                    for line in f:
-                                        if line.startswith('Receiver:'):
-                                            log_receiver_name = line.split(':', 1)[1].strip()
-                                            break
-                                        # Stop after first few lines (header only)
-                                        if line.startswith('==='):
-                                            break
-                            except Exception:
-                                pass
-                            if telemetry_history:
-                                self.logger.info(f"Loaded {len(telemetry_history)} history points from log for Kindle view")
-                
-                # Update receiver device_id from log if found (prioritize log receiver name for historical sondes)
-                if log_receiver_name:
-                    receiver['device_id'] = log_receiver_name
-                    self.logger.info(f"Updated receiver device_id to {log_receiver_name} from log file")
-                
-                # Get system info
-                try:
-                    system_info = self._get_system_info()
-                except Exception as e:
-                    self.logger.error(f"Error getting system info: {e}", exc_info=True)
-                    system_info = {'uptime_seconds': 0, 'cpu_percent': 0, 'memory_percent': 0}
-                
-                # Get station name
-                station_callsign = self.config.get('station', {}).get('callsign', 'OpenWXSDR')
-                station_name = f"OpenWX ● SDR - {station_callsign} Gateway"
-                
-                # Generate image
-                try:
-                    image_bytes = generate_receiver_detail_image(
-                        device_type='touch',
-                        station_name=station_name,
-                        receiver=receiver,
-                        sonde=sonde,
-                        system_info=system_info,
-                        version=__version__,
-                        telemetry_history=telemetry_history
-                    )
-                except Exception as e:
-                    self.logger.error(f"Error generating sonde detail: {e}", exc_info=True)
-                    return Response(f"Image generation error: {e}", status=500)
-                
-                return Response(image_bytes, mimetype='image/png')
-                
-            except Exception as e:
-                self.logger.error(f"Error generating sonde detail: {e}", exc_info=True)
-                return Response(f"Error: {e}", status=500)
+            return _kindle_sonde_detail(sonde_serial, 'touch')
 
         @self.app.route('/api/kindle/sonde/<sonde_serial>/pw.png')
         def get_kindle_sonde_detail_paperwhite(sonde_serial):
-            """Generate detailed Kindle Paperwhite dashboard for a specific sonde."""
-            try:
-                from ..kindle.dashboard_generator import generate_receiver_detail_image
-                
-                # Get sonde by serial
-                sonde = None
-                try:
-                    # First try active sondes
-                    sondes = self._get_active_sondes_for_dashboard()
-                    for s in sondes:
-                        if s.get('serial') == sonde_serial:
-                            sonde = s
-                            break
-                    
-                    # If not in active sondes, try to construct from historical data in memory
-                    if not sonde and sonde_serial in self.sondes and len(self.sondes[sonde_serial]) > 0:
-                        # Get last telemetry point
-                        last_telem = self.sondes[sonde_serial][-1]
-                        
-                        # Construct sonde dict from historical data
-                        sonde = {
-                            'serial': sonde_serial,
-                            'type': last_telem.get('type', 'Unknown'),
-                            'frequency': last_telem.get('frequency', 0) * 1e6 if last_telem.get('frequency', 0) < 1000 else last_telem.get('frequency', 0),
-                            'latitude': last_telem.get('lat', 0),
-                            'longitude': last_telem.get('lon', 0),
-                            'altitude': last_telem.get('alt', 0),
-                            'velocity_h': last_telem.get('vel_h', 0),
-                            'velocity_v': last_telem.get('vel_v', 0),
-                            'heading': last_telem.get('heading', 0),
-                            'rssi': last_telem.get('rssi', 0),
-                            'snr': last_telem.get('snr', 0),
-                            'sats': last_telem.get('sats', 0),
-                            'battery': last_telem.get('batt', 0),
-                            'frame': last_telem.get('frame', 0),
-                            'last_update': time.time(),  # Current time as fallback
-                        }
-                        self.logger.info(f"Kindle view: Using in-memory historical data for sonde {sonde_serial}")
-                    
-                    # If still not found, try loading from log files
-                    if not sonde:
-                        sonde = self._load_sonde_from_logs(sonde_serial)
-                    
-                    if not sonde:
-                        return Response(f"Sonde {sonde_serial} not found (not active, not in memory, no log files)", status=404)
-                    
-                except Exception as e:
-                    self.logger.error(f"Error getting sonde: {e}", exc_info=True)
-                    return Response(f"Error getting sonde: {e}", status=500)
-                
-                # Find receiver decoding this sonde
-                receiver = None
-                try:
-                    receivers = self._get_receiver_status()
-                    sonde_freq = sonde.get('frequency', 0)
-                    for rx in receivers:
-                        if rx.get('state') == 'DECODING':
-                            rx_freq = rx.get('frequency', 0)
-                            if abs(sonde_freq - rx_freq) < 50000:  # 50 kHz tolerance
-                                receiver = rx
-                                receiver['sonde_serial'] = sonde_serial
-                                break
-                    
-                    # If no receiver found, create a minimal one
-                    if not receiver:
-                        receiver = {
-                            'device_id': 'Unknown',
-                            'state': 'DECODING',
-                            'frequency': sonde_freq,
-                            'freq_label': f"{sonde_freq/1e6:.3f} MHz",
-                            'sonde_type': sonde.get('type', 'Unknown'),
-                            'sonde_serial': sonde_serial
-                        }
-                except Exception as e:
-                    self.logger.error(f"Error getting receivers: {e}", exc_info=True)
-                    # Create minimal receiver
-                    receiver = {
-                        'device_id': 'Unknown',
-                        'state': 'DECODING',
-                        'frequency': sonde.get('frequency', 0),
-                        'freq_label': f"{sonde.get('frequency', 0)/1e6:.3f} MHz",
-                        'sonde_type': sonde.get('type', 'Unknown'),
-                        'sonde_serial': sonde_serial
-                    }
-                
-                # Get telemetry history for this sonde
-                telemetry_history = None
-                log_receiver_name = None
-                if sonde_serial in self.sondes and len(self.sondes[sonde_serial]) > 0:
-                    telemetry_history = self.sondes[sonde_serial][-100:]  # Last 100 points
-                elif sonde and sonde.get('serial') == sonde_serial:
-                    # If sonde was loaded from log files, load full history too
-                    log_dir = 'data/logs'
-                    if os.path.exists(log_dir):
-                        sonde_logs = []
-                        for fname in os.listdir(log_dir):
-                            if fname.startswith(f"{sonde_serial}-") and fname.endswith('.log'):
-                                sonde_logs.append(os.path.join(log_dir, fname))
-                        if sonde_logs:
-                            logfile = sorted(sonde_logs)[-1]
-                            telemetry_history = self._load_history_from_log(logfile, sonde_serial, sonde.get('type', 'Unknown'))
-                            # Try to extract receiver name from log header
-                            try:
-                                with open(logfile, 'r', encoding='utf-8', errors='ignore') as f:
-                                    for line in f:
-                                        if line.startswith('Receiver:'):
-                                            log_receiver_name = line.split(':', 1)[1].strip()
-                                            break
-                                        # Stop after first few lines (header only)
-                                        if line.startswith('==='):
-                                            break
-                            except Exception:
-                                pass
-                            if telemetry_history:
-                                self.logger.info(f"Loaded {len(telemetry_history)} history points from log for Kindle view")
-                
-                # Update receiver device_id from log if found (prioritize log receiver name for historical sondes)
-                if log_receiver_name:
-                    receiver['device_id'] = log_receiver_name
-                    self.logger.info(f"Updated receiver device_id to {log_receiver_name} from log file")
-                
-                # Get system info
-                try:
-                    system_info = self._get_system_info()
-                except Exception as e:
-                    self.logger.error(f"Error getting system info: {e}", exc_info=True)
-                    system_info = {'uptime_seconds': 0, 'cpu_percent': 0, 'memory_percent': 0}
-                
-                # Get station name
-                station_callsign = self.config.get('station', {}).get('callsign', 'OpenWXSDR')
-                station_name = f"OpenWX ● SDR - {station_callsign} Gateway"
-                
-                # Generate image
-                try:
-                    image_bytes = generate_receiver_detail_image(
-                        device_type='paperwhite',
-                        station_name=station_name,
-                        receiver=receiver,
-                        sonde=sonde,
-                        system_info=system_info,
-                        version=__version__,
-                        telemetry_history=telemetry_history
-                    )
-                except Exception as e:
-                    self.logger.error(f"Error generating sonde detail: {e}", exc_info=True)
-                    return Response(f"Image generation error: {e}", status=500)
-                
-                return Response(image_bytes, mimetype='image/png')
-                
-            except Exception as e:
-                self.logger.error(f"Error generating sonde detail: {e}", exc_info=True)
-                return Response(f"Error: {e}", status=500)
+            return _kindle_sonde_detail(sonde_serial, 'paperwhite')
 
         @self.app.route('/api/service_status')
         def get_service_status():
@@ -2068,21 +2161,11 @@ class WebUI:
                 if action not in ('stop', 'restart'):
                     return jsonify({'success': False, 'error': 'Invalid action'})
 
-                cmd = ['sudo', 'systemctl', action, 'openwxsdr.service']
-                subprocess.run(cmd, check=False)
+                # Windows / Android: the gateway stops itself; let this reply go out first.
+                host_service_control(action, delay=0.5 if (IS_WINDOWS or IS_ANDROID) else 0)
                 return jsonify({'success': True, 'action': action})
             except Exception as e:
                 self.logger.error(f"Error controlling service: {e}")
-                return jsonify({'success': False, 'error': str(e)})
-
-        @self.app.route('/api/system_config_check')
-        def get_system_config_check():
-            """Aggregated installation / configuration diagnostics for the
-            'System configuration' modal (install + softchain + config state)."""
-            try:
-                return jsonify({'success': True, **self._system_config_check()})
-            except Exception as e:
-                self.logger.error(f"Error in system_config_check: {e}", exc_info=True)
                 return jsonify({'success': False, 'error': str(e)})
 
         @self.app.route('/api/logfiles')
@@ -2256,6 +2339,10 @@ class WebUI:
                 if current_frame and current_frame.get('timestamp'):
                     frames.append(current_frame)
                 
+                # Implausible frames (written before the live filter existed:
+                # 34 906 992 m, 300 km jumps) are left out of the charts.
+                frames = clean_points(frames, self.config, t_key='timestamp', drop=True)
+
                 # Ensure all frames have the expected fields (with None if missing)
                 _st = self.config.get('station', {})
                 for frame in frames:
@@ -2302,7 +2389,7 @@ class WebUI:
             """Parse activity logfile and return receiver statistics (synchronous, no progress)"""
             try:
                 days = request.args.get('days', type=int)
-                return jsonify(self._compute_rx_statistics(filename, days=days))
+                return jsonify(_json_safe(self._compute_rx_statistics(filename, days=days)))
             except _RxStatsError as e:
                 return jsonify({'error': str(e)}), e.status_code
             except Exception as e:
@@ -2389,7 +2476,7 @@ class WebUI:
                 job = self._rx_stats_jobs.get(job_id)
                 if job is not None:
                     job['done'] = True
-                    job['result'] = result
+                    job['result'] = _json_safe(result)
         except Exception as e:
             self.logger.error(f"Error in RX statistics job {job_id}: {e}")
             with self._rx_stats_jobs_lock:
@@ -2398,6 +2485,24 @@ class WebUI:
                     job['done'] = True
                     job['error'] = str(e)
 
+    def _report_service(self):
+        return get_report_service(self.config,
+                                  lambda: getattr(self.decoder_manager, 'spectrum_history', None))
+
+    def _sigint_enabled(self) -> bool:
+        """sigint_enable (2.0.16.017): top level of config.yaml or under webui:;
+        the spelling 'signint_enable' is accepted too."""
+        cfg = self.config or {}
+        web = cfg.get('webui', {}) or {}
+        for src in (cfg, web):
+            for key in ('sigint_enable', 'signint_enable'):
+                if key in src:
+                    v = src[key]
+                    if isinstance(v, str):
+                        return v.strip().lower() in ('1', 'true', 'yes', 'on')
+                    return bool(v)
+        return False
+
     def _static_js_version(self) -> int:
         """mtime of rx-statistics-common.js, used as a cache-busting query string on the
         <script> tag. Without this, browsers happily keep serving a stale cached copy of
@@ -2405,9 +2510,12 @@ class WebUI:
         selector shows up), but clicks/selections silently keep running old JS logic that
         never sends the new request parameters, which looks exactly like "the server is
         ignoring my selection" even though the server-side code is correct."""
+        js_dir = os.path.join('static', 'js')
         try:
-            return int(os.path.getmtime(os.path.join('static', 'js', 'rx-statistics-common.js')))
-        except OSError:
+            # Newest of all dashboard scripts (rx-statistics-common.js, band-waterfall.js).
+            return int(max(os.path.getmtime(os.path.join(js_dir, n))
+                           for n in os.listdir(js_dir) if n.endswith('.js')))
+        except (OSError, ValueError):
             return 0
 
     def _load_rx_stats_cache(self):
@@ -2431,102 +2539,177 @@ class WebUI:
         try:
             with self._rx_stats_cache_lock:
                 payload = {'activity': self._rx_stats_activity_cache, 'files': self._rx_stats_file_cache}
-            tmp_path = self._rx_stats_cache_path + '.tmp'
-            with open(tmp_path, 'w', encoding='utf-8') as f:
-                json.dump(payload, f)
-            os.replace(tmp_path, self._rx_stats_cache_path)
+            # Two statistics jobs (dashboard and map page, or a double click)
+            # used to share one .tmp file: the first rename took it away from
+            # the second. One writer at a time, each with its own temp file.
+            with self._rx_stats_save_lock:
+                cache_dir = os.path.dirname(self._rx_stats_cache_path) or '.'
+                os.makedirs(cache_dir, exist_ok=True)
+                tmp_path = f"{self._rx_stats_cache_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+                try:
+                    with open(tmp_path, 'w', encoding='utf-8') as f:
+                        json.dump(_json_safe(payload), f)
+                    os.replace(tmp_path, self._rx_stats_cache_path)
+                finally:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
         except Exception as e:
             self.logger.warning(f"Failed to save RX statistics cache: {e}")
 
-    def _scan_sonde_logfile(self, log_path: str, need_first_alt: bool, need_last_alt: bool):
-        """Single sequential pass over one sonde logfile: per-day frame counts, the sonde
-        type header, and (if requested) the first/last altitude seen. Frame-day counting
-        requires reading the whole file anyway, so first/last altitude are extracted from
-        that same pass instead of the extra separate reads used previously."""
+    # Bump whenever _scan_sonde_logfile() returns more/different fields, so per-file
+    # cache entries written by an older version are rescanned once (2.0.16.027).
+    _RX_SCAN_VERSION = 2
+    # <serial>-YYYYMMDD-HHMMSS.log (the timestamp is the local start of the session).
+    # Greedy serial: M10/M20 serials carry dashes ("506-2-14816").
+    _SONDE_LOG_RE = re.compile(r'^(?P<serial>.+)-(?P<date>\d{8})-(?P<time>\d{6})\.log$')
+    _NUM_RE = re.compile(r'[+-]?\d+(?:\.\d+)?')
+    # Base types used by the activity log ('sonde_first_frame'); logfile headers can
+    # carry the subtype (RS41-SGP, DFM17, ...), which is folded back onto these.
+    _BASE_SONDE_TYPES = ('RS41', 'RS92', 'DFM', 'M10', 'M20', 'MRZ', 'MTS01', 'LMS6',
+                         'iMet', 'IMET', 'MEISEI', 'IMS100', 'RS11G', 'PS-15', 'WXR301')
+
+    def _scan_sonde_logfile(self, log_path: str) -> dict:
+        """Single sequential pass over one sonde logfile.
+
+        Returns per-day frame counts, the frame total, the sonde type header, the
+        first/last plausible altitude, and the reception values of the FIRST frame
+        (frequency, RSSI, SNR, satellites, altitude). The first-frame values let a
+        sonde be counted in the RX statistics straight from its logfile when the
+        activity log has no 'sonde_first_frame' event for it (2.0.16.027 backfill:
+        logs older than the activity log, or written under another callsign)."""
         frames_by_day = {}
+        frame_count = 0
         sonde_type = 'Unknown'
         first_alt = None
         last_alt = None
-        in_frame = False
+        first_frame = {}
         try:
             with open(log_path, 'r', encoding='utf-8', errors='ignore') as f:
                 for line in f:
                     line = line.strip()
+                    if not line:
+                        continue
                     if line.startswith('Sonde:') and '(' in line:
                         if sonde_type == 'Unknown':
                             try:
-                                sonde_type = line.split('(')[1].split(')')[0].strip()
+                                sonde_type = line.split('(')[1].split(')')[0].strip() or 'Unknown'
                             except Exception:
                                 pass
                         continue
                     if line.startswith('Frame '):
-                        in_frame = True
+                        frame_count += 1
                         parts = line.split(' - ', 1)
                         if len(parts) == 2:
                             try:
                                 dt = datetime.fromisoformat(parts[1].strip().rstrip('Z'))
                                 if dt.year >= 2020:
-                                    # (years < 2020 are excluded below in the caller's
-                                    # merge step too; kept here so cached per-file results
-                                    # never contain the glitch date in the first place)
+                                    # years < 2020 = GPS week glitch, never counted
                                     day_key = dt.strftime('%Y-%m-%d')
                                     frames_by_day[day_key] = frames_by_day.get(day_key, 0) + 1
                             except ValueError:
                                 pass
                         continue
-                    if in_frame and line.startswith('Altitude:'):
-                        try:
-                            alt = float(line.split(':')[1].replace('m', '').strip())
-                            if need_first_alt and first_alt is None:
-                                first_alt = alt
-                            if need_last_alt:
-                                last_alt = alt
-                        except Exception:
-                            pass
+                    if frame_count == 0:
+                        continue
+                    key, sep, val = line.partition(':')
+                    if not sep:
+                        continue
+                    if key == 'Altitude':
+                        m = self._NUM_RE.search(val)
+                        if not m:
+                            continue
+                        alt = float(m.group(0))
+                        if not math.isfinite(alt) or not (
+                                self._plaus_cfg['min_alt_m'] <= alt <= self._plaus_cfg['max_alt_m']):
+                            continue
+                        if first_alt is None:
+                            first_alt = alt
+                        last_alt = alt
+                        if frame_count == 1:
+                            first_frame['alt'] = alt
+                    elif frame_count == 1 and key in ('Frequency', 'RSSI', 'SNR', 'Satellites'):
+                        m = self._NUM_RE.search(val)
+                        if not m:
+                            continue
+                        v = float(m.group(0))
+                        if not math.isfinite(v):
+                            continue
+                        name = {'Frequency': 'frequency', 'RSSI': 'rssi',
+                                'SNR': 'snr', 'Satellites': 'sats'}[key]
+                        first_frame[name] = int(v) if name == 'sats' else v
         except Exception as e:
             self.logger.warning(f"Error scanning sonde logfile {log_path}: {e}")
-        return frames_by_day, sonde_type, first_alt, last_alt
+        return {
+            'frames_by_day': frames_by_day,
+            'frame_count': frame_count,
+            'sonde_type': sonde_type,
+            'first_alt': first_alt,
+            'last_alt': last_alt,
+            'first_frame': first_frame,
+        }
 
-    def _compute_rx_statistics(self, filename: str, days: Optional[int] = None, progress_cb=None) -> dict:
-        """Parse an activity logfile and return receiver statistics.
+    def _get_sonde_file_scan(self, log_path: str) -> Optional[dict]:
+        """Cached _scan_sonde_logfile(). A closed session's logfile never changes again,
+        so an mtime+size match (and the same scan version) means the cached result is
+        still accurate; the growing logfile of a sonde in flight is simply rescanned."""
+        try:
+            st = os.stat(log_path)
+            mtime, fsize = st.st_mtime, st.st_size
+        except OSError as e:
+            self.logger.warning(f"Error accessing sonde logfile {log_path}: {e}")
+            return None
+        with self._rx_stats_cache_lock:
+            cached = self._rx_stats_file_cache.get(log_path)
+        if (cached is not None and cached.get('v') == self._RX_SCAN_VERSION
+                and cached.get('mtime') == mtime and cached.get('size') == fsize):
+            return cached
+        result = self._scan_sonde_logfile(log_path)
+        result.update({'v': self._RX_SCAN_VERSION, 'mtime': mtime, 'size': fsize})
+        with self._rx_stats_cache_lock:
+            self._rx_stats_file_cache[log_path] = result
+        return result
 
-        If progress_cb is given, it's called as progress_cb(current, total, filename)
-        once per sonde logfile scanned, so a caller (e.g. a background job) can report
-        "processing file X/Y" — scanning every sonde logfile for frame counts is the
-        dominant cost on a gateway with a long tracking history.
+    @staticmethod
+    def _guess_sonde_type_from_serial(serial: str) -> str:
+        """Last-resort type from the serial pattern (serials carry no type prefix)."""
+        if not serial:
+            return 'Unknown'
+        if '-' in serial and serial[0].isdigit():
+            return 'M20'          # hyphenated numeric serials: M10/M20
+        if serial.isdigit() and len(serial) == 8:
+            return 'DFM'
+        if serial[0].isalpha() and serial[1:].isdigit() and len(serial) in (8, 9):
+            return 'RS41'
+        if serial.upper().startswith('IMET'):
+            return 'iMet'
+        return 'Unknown'
 
-        Historical sonde logfiles never change once a session is over, and the activity
-        log only ever grows by appending — so both are cached (self._rx_stats_file_cache /
-        self._rx_stats_activity_cache) and only new-or-changed files / new bytes get
-        (re-)read on each call, instead of rescanning the entire history from scratch.
+    @classmethod
+    def _base_sonde_type(cls, stype: Optional[str]) -> str:
+        """Fold a logfile header subtype (RS41-SGP, DFM17, M20 ...) onto the base type
+        the activity log uses, so backfilled and live sondes share one pie slice."""
+        s = (stype or '').strip()
+        if not s or s == 'Unknown':
+            return ''
+        for base in cls._BASE_SONDE_TYPES:
+            if s.upper().startswith(base.upper()):
+                return 'iMet' if base == 'IMET' else base
+        return s
 
-        If days is given, only data from the last `days` days is included in the result
-        (and drives which sonde logfiles even need to be looked at) — this both narrows
-        the returned charts to the requested range and, on a gateway with a long history,
-        is the main lever for making an *uncached* first-ever request fast: a short range
-        means far fewer serials/logfiles to touch.
-        """
-        log_dir = 'data/logs'
-        # Security: prevent directory traversal
-        if '..' in filename or '/' in filename or '\\' in filename:
-            raise _RxStatsError('Invalid filename', 400)
+    def _parse_activity_log(self, filename: str):
+        """Incrementally parse one JSON-lines activity log (openwxsdr_<callsign>.log).
 
-        filepath = os.path.join(log_dir, filename)
-        if not os.path.exists(filepath):
-            raise _RxStatsError('File not found', 404)
-
-        # Must be an activity log
-        if not filename.startswith('openwxsdr_'):
-            raise _RxStatsError('Not an activity log', 400)
-
-        # --- Parse JSON activity log, incrementally -------------------------------
-        # The file is append-only (new events are only ever added at the end), so we
-        # resume from the byte offset we stopped at last time and only parse new lines,
-        # merging them onto the cached event lists from earlier calls.
+        The file is append-only, so parsing resumes from the byte offset reached last
+        time and merges new lines onto the cached event lists. Returns
+        (decoder_events, sonde_events, sonde_stopped_events)."""
+        filepath = os.path.join('data', 'logs', filename)
         with self._rx_stats_cache_lock:
             cached_activity = self._rx_stats_activity_cache.get(filename)
 
-        file_size = os.path.getsize(filepath)
+        try:
+            file_size = os.path.getsize(filepath)
+        except OSError:
+            return [], [], []
         if cached_activity is not None and cached_activity.get('offset', 0) <= file_size:
             start_offset = cached_activity['offset']
             decoder_events = list(cached_activity.get('decoder_events', []))
@@ -2556,100 +2739,146 @@ class WebUI:
                     continue
                 try:
                     event = json.loads(line)
-                    event_type = event.get('action')  # Changed from 'event' to 'action'
-                    timestamp = event.get('datetime')  # Changed from 'timestamp' to 'datetime'
-
-                    # Decoder start/stop events
-                    if event_type in ['decoder_start', 'decoder_stop']:
-                        freq = event.get('data', {}).get('frequency_mhz')
-                        stype = event.get('data', {}).get('sonde_type')
-
-                        # Store frequency → sonde_type mapping from decoder_start.
-                        # Key as a string (not float) so this dict round-trips cleanly
-                        # through the JSON cache file without a key-type mismatch.
-                        if event_type == 'decoder_start' and freq and stype:
-                            freq_to_sonde_type[str(round(freq, 2))] = stype
-
-                        decoder_events.append({
-                            'timestamp': timestamp,
-                            'event': event_type,
-                            'frequency': freq,
-                            'sonde_type': stype
-                        })
-
-                    # Sonde first frame events
-                    elif event_type == 'sonde_first_frame':
-                        data = event.get('data', {})
-                        stype = data.get('sonde_type', '').strip()
-                        freq = data.get('frequency_mhz')
-                        serial = data.get('serial', '')
-
-                        # If sonde_type is empty, try to determine from frequency mapping
-                        if not stype and freq:
-                            stype = freq_to_sonde_type.get(str(round(freq, 2)), '')
-
-                        # If still empty, use serial pattern as fallback
-                        # NOTE: Serial IDs no longer have M10-/M20-/DFM-/iMet- prefixes
-                        if not stype and serial:
-                            # M10/M20: Often contains hyphens like "310-2-02647"
-                            if '-' in serial and serial[0].isdigit():
-                                stype = 'M20'  # Default to M20 for hyphenated numeric serials
-                            # DFM: 8 digits (no prefix anymore)
-                            elif serial.isdigit() and len(serial) == 8:
-                                stype = 'DFM'
-                            # RS41: Starts with letter followed by 7-8 digits
-                            elif serial[0].isalpha() and serial[1:].isdigit() and len(serial) in (8, 9):
-                                stype = 'RS41'
-                            # iMet: Often numeric or alphanumeric
-                            elif serial.startswith('iMet') or serial.startswith('IMET'):
-                                stype = 'iMet'
-                            else:
-                                stype = 'Unknown'
-
-                        sonde_events.append({
-                            'timestamp': timestamp,
-                            'serial': serial,
-                            'sonde_type': stype,
-                            'frequency': freq,
-                            'rssi': data.get('rssi'),
-                            'snr': data.get('snr'),
-                            'sats': data.get('sats'),
-                            'alt': data.get('alt')  # Include altitude
-                        })
-
-                    # Sonde stopped events (for frame counts)
-                    elif event_type == 'sonde_stopped':
-                        data = event.get('data', {})
-                        sonde_stopped_events.append({
-                            'timestamp': timestamp,
-                            'serial': data.get('serial'),
-                            'total_frames': data.get('total_frames', 0)
-                        })
-
                 except json.JSONDecodeError:
                     continue
+                if not isinstance(event, dict):
+                    continue
+                event_type = event.get('action')
+                timestamp = event.get('datetime')
+                data = event.get('data') or {}
+                if not isinstance(data, dict):
+                    data = {}
 
-        # Retain at most ~110 days of event history in the cache — comfortably more than
-        # the longest selectable range (3 months / ~92 days) the web UI ever requests, so
-        # this bounds the cache's on-disk size indefinitely without affecting any range
-        # actually shown. The underlying sonde logfiles on disk are untouched either way.
-        cache_retention_cutoff = (datetime.now() - timedelta(days=110)).strftime('%Y-%m-%d %H:%M:%S')
+                if event_type in ('decoder_start', 'decoder_stop'):
+                    freq = data.get('frequency_mhz')
+                    stype = data.get('sonde_type')
+                    # Key as a string (not float) so this dict round-trips cleanly
+                    # through the JSON cache file without a key-type mismatch.
+                    if event_type == 'decoder_start' and isinstance(freq, (int, float)) and stype:
+                        freq_to_sonde_type[str(round(freq, 2))] = stype
+                    decoder_events.append({
+                        'timestamp': timestamp,
+                        'event': event_type,
+                        'frequency': freq,
+                        'sonde_type': stype
+                    })
+
+                elif event_type == 'sonde_first_frame':
+                    stype = (data.get('sonde_type') or '').strip()
+                    freq = data.get('frequency_mhz')
+                    serial = data.get('serial', '') or ''
+                    if not stype and isinstance(freq, (int, float)):
+                        stype = freq_to_sonde_type.get(str(round(freq, 2)), '')
+                    if not stype:
+                        stype = self._guess_sonde_type_from_serial(serial)
+                    sonde_events.append({
+                        'timestamp': timestamp,
+                        'serial': serial,
+                        'sonde_type': stype,
+                        'frequency': freq,
+                        'rssi': data.get('rssi'),
+                        'snr': data.get('snr'),
+                        'sats': data.get('sats'),
+                        'alt': data.get('alt')
+                    })
+
+                elif event_type == 'sonde_stopped':
+                    sonde_stopped_events.append({
+                        'timestamp': timestamp,
+                        'serial': data.get('serial'),
+                        'total_frames': data.get('total_frames', 0)
+                    })
+
+        # Keep ~13 months of events in the cache: more than the longest selectable
+        # range (1 year), and it bounds the cache file. Logfiles on disk are untouched.
+        cache_retention_cutoff = (datetime.now() - timedelta(days=400)).strftime('%Y-%m-%d %H:%M:%S')
 
         def _not_too_old(ts):
             return not ts or ts >= cache_retention_cutoff
 
+        decoder_events = [e for e in decoder_events if _not_too_old(e.get('timestamp'))]
+        sonde_events = [e for e in sonde_events if _not_too_old(e.get('timestamp'))]
+        sonde_stopped_events = [e for e in sonde_stopped_events if _not_too_old(e.get('timestamp'))]
         with self._rx_stats_cache_lock:
             self._rx_stats_activity_cache[filename] = {
                 'offset': committed_offset,
-                'decoder_events': [e for e in decoder_events if _not_too_old(e.get('timestamp'))],
-                'sonde_events': [e for e in sonde_events if _not_too_old(e.get('timestamp'))],
-                'sonde_stopped_events': [e for e in sonde_stopped_events if _not_too_old(e.get('timestamp'))],
+                'decoder_events': decoder_events,
+                'sonde_events': sonde_events,
+                'sonde_stopped_events': sonde_stopped_events,
                 'freq_to_sonde_type': freq_to_sonde_type,
             }
+        return decoder_events, sonde_events, sonde_stopped_events
 
-        # --- Apply the requested time range (view-level filter over the full cached
-        # history — the cache above always keeps ~110 days regardless of what's asked
-        # for here, so switching the dropdown to a wider range never needs a re-scan). --
+    def _compute_rx_statistics(self, filename: str, days: Optional[int] = None, progress_cb=None) -> dict:
+        """Receiver statistics for the RX statistics dialog.
+
+        Sources (2.0.16.027):
+        - ALL activity logs in data/logs (openwxsdr_*.log, e.g. after a callsign
+          change), not only the one passed in `filename` (still validated, and
+          always included).
+        - The sonde logfiles (<serial>-YYYYMMDD-HHMMSS.log) themselves: every logfile
+          in the range whose serial/day has no 'sonde_first_frame' event in any
+          activity log is counted as a received sonde (backfill), with type, frequency,
+          RSSI, SNR, satellites and altitude taken from its header and first frame.
+          So sondes from before the activity log started are no longer missing.
+
+        If progress_cb is given, it's called as progress_cb(current, total, filename)
+        once per sonde logfile scanned. Scan results are cached per logfile
+        (mtime+size), activity logs by byte offset, so only new data is read again.
+
+        If days is given, only data from the last `days` days is included.
+        """
+        log_dir = 'data/logs'
+        # Security: prevent directory traversal
+        if '..' in filename or '/' in filename or '\\' in filename:
+            raise _RxStatsError('Invalid filename', 400)
+
+        filepath = os.path.join(log_dir, filename)
+        if not os.path.exists(filepath):
+            raise _RxStatsError('File not found', 404)
+
+        # Must be an activity log
+        if not filename.startswith('openwxsdr_'):
+            raise _RxStatsError('Not an activity log', 400)
+
+        # List the directory ONCE (re-listing per serial was the main reason RX
+        # statistics got slower the longer a gateway had been running).
+        try:
+            all_log_files = os.listdir(log_dir)
+        except OSError:
+            all_log_files = []
+
+        # --- Activity logs: all of them, merged ---------------------------------
+        activity_logs = sorted(f for f in all_log_files
+                               if f.startswith('openwxsdr_') and f.endswith('.log'))
+        if filename not in activity_logs:
+            activity_logs.append(filename)
+        decoder_events, sonde_events, sonde_stopped_events = [], [], []
+        seen_first_frames = set()
+        for name in activity_logs:
+            try:
+                d_ev, s_ev, st_ev = self._parse_activity_log(name)
+            except Exception as e:
+                self.logger.warning(f"RX statistics: cannot read activity log {name}: {e}")
+                continue
+            decoder_events.extend(d_ev)
+            for e in s_ev:
+                key = (e.get('serial'), e.get('timestamp'))
+                if key in seen_first_frames:
+                    continue
+                seen_first_frames.add(key)
+                sonde_events.append(e)
+            sonde_stopped_events.extend(st_ev)
+
+        def _ts_key(e):
+            return e.get('timestamp') or ''
+
+        decoder_events.sort(key=_ts_key)
+        sonde_events.sort(key=_ts_key)
+        sonde_stopped_events.sort(key=_ts_key)
+
+        # --- Requested time range ------------------------------------------------
+        cutoff_str = None
         if days is not None:
             cutoff_str = (datetime.now() - timedelta(days=days)).strftime('%Y-%m-%d %H:%M:%S')
 
@@ -2660,234 +2889,194 @@ class WebUI:
             sonde_events = [e for e in sonde_events if _in_range(e.get('timestamp'))]
             sonde_stopped_events = [e for e in sonde_stopped_events if _in_range(e.get('timestamp'))]
 
-        # RSSI/sats values are derived from (already time-filtered) sonde_events rather
-        # than accumulated during parsing, so they stay correct across cached/incremental
-        # parses and different day-range selections without needing their own cache entry.
-        rssi_values = [s['rssi'] for s in sonde_events if s.get('rssi') is not None]
-        sats_values = [s['sats'] for s in sonde_events if s.get('sats') is not None]
+        # --- Sonde logfiles --------------------------------------------------------
+        sonde_files = {}     # path -> (serial, start 'YYYY-MM-DD HH:MM:SS', local time)
+        files_by_serial = {}
+        for fname in all_log_files:
+            if fname.startswith('openwxsdr_'):
+                continue
+            m = self._SONDE_LOG_RE.match(fname)
+            if not m:
+                continue
+            try:
+                start = datetime.strptime(m.group('date') + m.group('time'), '%Y%m%d%H%M%S')
+            except ValueError:
+                continue
+            path = os.path.join(log_dir, fname)
+            serial = m.group('serial')
+            sonde_files[path] = (serial, start.strftime('%Y-%m-%d %H:%M:%S'))
+            files_by_serial.setdefault(serial, []).append(path)
 
-        # Calculate statistics - count unique sondes by serial
-        total_sondes = len(set(sonde['serial'] for sonde in sonde_events if sonde.get('serial')))
+        activity_serials = set(s.get('serial') for s in sonde_events if s.get('serial'))
+        in_range_files = [p for p, (_ser, ts) in sonde_files.items()
+                          if cutoff_str is None or ts >= cutoff_str]
+        to_scan = set(in_range_files)
+        for serial in activity_serials:
+            to_scan.update(files_by_serial.get(serial, []))
+        to_scan = sorted(to_scan, key=lambda p: (sonde_files[p][1], p))
+
+        scans = {}
+        total_files = len(to_scan)
+        for idx, path in enumerate(to_scan, 1):
+            if progress_cb is not None:
+                try:
+                    progress_cb(idx, total_files, os.path.basename(path))
+                except Exception:
+                    pass
+            scan = self._get_sonde_file_scan(path)
+            if scan is not None:
+                scans[path] = scan
+        if to_scan:
+            # Best-effort: a failed save just means the next call re-scans a bit more.
+            self._save_rx_stats_cache()
+
+        # --- Backfill sondes the activity logs don't know -------------------------
+        # A logfile counts as known when the activity logs have a first-frame event of
+        # the same serial within 12 h of the logfile's start (the event is written a
+        # moment after the file is created, possibly after midnight).
+        known_starts = {}
+        for s in sonde_events:
+            try:
+                known_starts.setdefault(s.get('serial'), []).append(
+                    datetime.strptime(s.get('timestamp') or '', '%Y-%m-%d %H:%M:%S'))
+            except ValueError:
+                pass
+        backfilled = 0
+        for path in sorted(in_range_files, key=lambda p: sonde_files[p][1]):
+            serial, ts = sonde_files[path]
+            start = datetime.strptime(ts, '%Y-%m-%d %H:%M:%S')
+            if any(abs((start - k).total_seconds()) < 12 * 3600
+                   for k in known_starts.get(serial, ())):
+                continue
+            scan = scans.get(path)
+            if not scan or not scan.get('frame_count'):
+                continue        # unreadable, or no decoded frame in it
+            ff = scan.get('first_frame') or {}
+            stype = (self._base_sonde_type(scan.get('sonde_type'))
+                     or self._guess_sonde_type_from_serial(serial))
+            sonde_events.append({
+                'timestamp': ts,
+                'serial': serial,
+                'sonde_type': stype,
+                'frequency': ff.get('frequency'),
+                'rssi': ff.get('rssi'),
+                'snr': ff.get('snr'),
+                'sats': ff.get('sats'),
+                'alt': ff.get('alt'),
+                'source': 'logfile',
+            })
+            known_starts.setdefault(serial, []).append(start)
+            backfilled += 1
+        if backfilled:
+            sonde_events.sort(key=_ts_key)
+
+        # RSSI/sats values are derived from the (time-filtered) sonde_events.
+        def _finite(v):
+            return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+        rssi_values = [s['rssi'] for s in sonde_events if _finite(s.get('rssi'))]
+        sats_values = [s['sats'] for s in sonde_events if _finite(s.get('sats'))]
+
+        # Count unique sondes by serial
+        unique_serials = set(s.get('serial') for s in sonde_events if s.get('serial'))
+        total_sondes = len(unique_serials)
         avg_rssi = sum(rssi_values) / len(rssi_values) if rssi_values else 0
         avg_sats = sum(sats_values) / len(sats_values) if sats_values else 0
 
-        # Group sondes by day for timeline (count unique sondes per day)
+        # Unique sondes per day
         sondes_by_day = {}
         for sonde in sonde_events:
             try:
-                # Parse datetime in format: '2026-06-17 12:34:56'
                 dt = datetime.strptime(sonde['timestamp'], '%Y-%m-%d %H:%M:%S')
-                day_key = dt.strftime('%Y-%m-%d')
-                if day_key not in sondes_by_day:
-                    sondes_by_day[day_key] = set()
-                sondes_by_day[day_key].add(sonde['serial'])
-            except:
-                pass
-
-        # Convert sets to counts
+            except (TypeError, ValueError, KeyError):
+                continue
+            sondes_by_day.setdefault(dt.strftime('%Y-%m-%d'), set()).add(sonde.get('serial'))
         sonde_timeline = {day: len(serials) for day, serials in sondes_by_day.items()}
-
-        # Calculate number of recorded days
         recorded_days = len(sondes_by_day)
 
-        # Calculate max sondes per day with date
         max_sondes_per_day = 0
         max_sondes_date = None
         if sonde_timeline:
-            max_day = max(sonde_timeline.items(), key=lambda x: (x[1], x[0]))  # Sort by count, then by date (latest)
+            max_day = max(sonde_timeline.items(), key=lambda x: (x[1], x[0]))  # count, then latest date
             max_sondes_per_day = max_day[1]
             max_sondes_date = max_day[0]
 
-        # 'total_frames_from_stopped' is a distinct, informational "completed
-        # sessions" stat — kept exactly as before. It must NOT be used to build the
-        # "Total Frames per Day" chart: 'sonde_stopped' events were only added to
-        # the activity logger in a later software version, so older activity logs
-        # have zero sonde_stopped events for weeks/months of otherwise-valid sonde
-        # history. Relying on them for frames_by_day silently dropped every earlier
-        # day from that chart while "Received Sondes per Day" (built from
-        # 'sonde_first_frame' events, which always existed) kept showing the full
-        # range. frames_by_day itself is computed below directly from each sonde's
-        # logfile instead, so it always covers the same range.
-        total_frames_from_stopped = sum(s.get('total_frames', 0) for s in sonde_stopped_events)
-        frames_by_day = {}
+        # 'total_frames_from_stopped' is an informational "completed sessions" stat
+        # only; 'sonde_stopped' events came later than the other events, so the
+        # "Total Frames per Day" chart is built from the sonde logfiles below.
+        total_frames_from_stopped = sum(s.get('total_frames', 0) or 0 for s in sonde_stopped_events)
 
-        # Group sonde types by unique serials (not total events)
         sonde_types_serials = {}
         for sonde in sonde_events:
-            stype = sonde.get('sonde_type', 'Unknown')
             serial = sonde.get('serial')
             if serial:
-                if stype not in sonde_types_serials:
-                    sonde_types_serials[stype] = set()
-                sonde_types_serials[stype].add(serial)
-
-        # Convert sets to counts
+                sonde_types_serials.setdefault(sonde.get('sonde_type') or 'Unknown', set()).add(serial)
         sonde_types = {stype: len(serials) for stype, serials in sonde_types_serials.items()}
 
-        # Get unique frequencies (rounded to 2 decimals) with dates
         from datetime import date as date_class
         today = date_class.today().strftime('%Y-%m-%d')
         frequencies_with_dates = {}
         for sonde in sonde_events:
             freq = sonde.get('frequency')
             timestamp = sonde.get('timestamp')
-            if freq is not None and timestamp:
-                freq_rounded = round(freq, 2)
-                try:
-                    dt = datetime.strptime(timestamp, '%Y-%m-%d %H:%M:%S')
-                    day_key = dt.strftime('%Y-%m-%d')
-                    if freq_rounded not in frequencies_with_dates:
-                        frequencies_with_dates[freq_rounded] = {'total': 0, 'today': 0}
-                    frequencies_with_dates[freq_rounded]['total'] += 1
-                    if day_key == today:
-                        frequencies_with_dates[freq_rounded]['today'] += 1
-                except:
-                    pass
+            if not _finite(freq) or not timestamp:
+                continue
+            freq_rounded = round(freq, 2)
+            entry = frequencies_with_dates.setdefault(freq_rounded, {'total': 0, 'today': 0})
+            entry['total'] += 1
+            if timestamp[:10] == today:
+                entry['today'] += 1
 
-        # Get first frame altitude per sonde serial (for altitude chart)
-        # Read ACTUAL first frame from sonde logfiles, not from activity log
+        # --- Frames per day + first/last altitude per serial (from logfiles) -----
+        frames_by_day = {}
         sonde_altitudes_dict = {}
         last_sonde_altitudes_dict = {}
+        for serial in unique_serials:
+            paths = sorted(p for p in files_by_serial.get(serial, []) if p in scans)
+            if not paths:
+                continue
+            sonde_type = 'Unknown'
+            for path in paths:
+                scan = scans[path]
+                for day, count in (scan.get('frames_by_day') or {}).items():
+                    frames_by_day[day] = frames_by_day.get(day, 0) + count
+                ftype = scan.get('sonde_type')
+                if ftype and ftype != 'Unknown':
+                    sonde_type = ftype
+            first_alt = scans[paths[0]].get('first_alt')
+            last_alt = scans[paths[-1]].get('last_alt')
+            if first_alt is not None:
+                sonde_altitudes_dict[serial] = {
+                    'serial': serial, 'altitude': first_alt, 'sonde_type': sonde_type
+                }
+            if last_alt is not None:
+                last_sonde_altitudes_dict[serial] = {
+                    'serial': serial, 'altitude': last_alt, 'sonde_type': sonde_type
+                }
 
-        # Build set of unique serials from sonde_events
-        unique_serials = set(s.get('serial') for s in sonde_events if s.get('serial'))
-
-        if os.path.exists(log_dir):
-            # CRITICAL: list the directory ONCE, not once per unique serial.
-            # This endpoint re-listed data/logs inside the loop below for
-            # every distinct sonde ever seen in the activity log — on a
-            # gateway with a long tracking history (hundreds of serials),
-            # that's hundreds of redundant directory listings and was the
-            # main reason RX statistics got slower the longer a gateway
-            # had been running.
-            all_log_files = os.listdir(log_dir)
-
-            # Resolve each serial's logfile list up front so total_log_files (used for
-            # progress reporting) is known before the scan starts. Restricting to
-            # unique_serials (already time-range filtered above) means a short range
-            # naturally skips almost all of a large gateway's log history entirely.
-            serial_logs_map = {}
-            total_log_files = 0
-            for serial in unique_serials:
-                prefix = f"{serial}-"
-                sonde_logs = [
-                    os.path.join(log_dir, fname) for fname in all_log_files
-                    if fname.startswith(prefix) and fname.endswith('.log')
-                ]
-                if sonde_logs:
-                    serial_logs_map[serial] = sonde_logs
-                    total_log_files += len(sonde_logs)
-
-            file_index = 0
-            for serial, sonde_logs in serial_logs_map.items():
-                sorted_logs = sorted(sonde_logs)  # filename contains the session timestamp
-                oldest_log = sorted_logs[0]
-                newest_log = sorted_logs[-1]
-                sonde_type = 'Unknown'
-
-                for log_path in sorted_logs:
-                    file_index += 1
-                    if progress_cb is not None:
-                        try:
-                            progress_cb(file_index, total_log_files, os.path.basename(log_path))
-                        except Exception:
-                            pass
-
-                    need_first_alt = (log_path == oldest_log)
-                    need_last_alt = (log_path == newest_log)
-
-                    try:
-                        st = os.stat(log_path)
-                        mtime, fsize = st.st_mtime, st.st_size
-                    except OSError as e:
-                        self.logger.warning(f"Error accessing sonde logfile {log_path}: {e}")
-                        continue
-
-                    with self._rx_stats_cache_lock:
-                        cached = self._rx_stats_file_cache.get(log_path)
-
-                    # A closed session's logfile never changes again, so an mtime+size
-                    # match means the cached scan result is still accurate — skip the
-                    # (potentially large) file read entirely. A currently-active sonde's
-                    # newest logfile keeps growing between calls, so it naturally fails
-                    # this check every time and gets rescanned fresh, without the closed
-                    # sessions around it (typically almost all of them) paying that cost.
-                    if cached is not None and cached.get('mtime') == mtime and cached.get('size') == fsize:
-                        file_frames = cached.get('frames_by_day', {})
-                        file_sonde_type = cached.get('sonde_type', 'Unknown')
-                        first_alt = cached.get('first_alt')
-                        last_alt = cached.get('last_alt')
-                    else:
-                        file_frames, file_sonde_type, first_alt, last_alt = self._scan_sonde_logfile(
-                            log_path, need_first_alt=need_first_alt, need_last_alt=need_last_alt
-                        )
-                        with self._rx_stats_cache_lock:
-                            self._rx_stats_file_cache[log_path] = {
-                                'mtime': mtime, 'size': fsize,
-                                'frames_by_day': file_frames,
-                                'sonde_type': file_sonde_type,
-                                'first_alt': first_alt,
-                                'last_alt': last_alt,
-                            }
-
-                    for day, count in file_frames.items():
-                        frames_by_day[day] = frames_by_day.get(day, 0) + count
-
-                    if file_sonde_type and file_sonde_type != 'Unknown':
-                        sonde_type = file_sonde_type
-
-                    if need_first_alt and first_alt is not None:
-                        sonde_altitudes_dict[serial] = {
-                            'serial': serial, 'altitude': first_alt, 'sonde_type': sonde_type
-                        }
-                    if need_last_alt and last_alt is not None:
-                        last_sonde_altitudes_dict[serial] = {
-                            'serial': serial, 'altitude': last_alt, 'sonde_type': sonde_type
-                        }
-
-            # Persist the (possibly updated) file/activity cache for next time. Best-effort:
-            # a failed save just means the next call re-scans a bit more, nothing is lost.
-            self._save_rx_stats_cache()
-
-        if days is not None:
-            # Clip any day that leaked in from a session logfile spanning further back
-            # than the requested range (e.g. a flight that started just before the
-            # cutoff), so the chart's x-axis never extends past what was asked for.
+        if cutoff_str is not None:
+            # Clip days that leaked in from a session spanning the cutoff.
             frames_by_day = {d: c for d, c in frames_by_day.items() if d >= cutoff_str[:10]}
 
-        # Fallback: use altitude from activity log if logfile read failed
-        # NOTE: Only fallback for FIRST frame altitude, not last
-        # (last frame requires actual logfile data to be meaningful)
+        # Fallback for the FIRST altitude only: activity log value if no logfile data
+        # (last altitude needs real logfile data to be meaningful).
         for sonde in sonde_events:
             serial = sonde.get('serial')
             alt = sonde.get('alt')
-            sonde_type = sonde.get('sonde_type', 'Unknown')
-            if serial and alt is not None:
-                # Add to first frame altitude if no logfile data
-                if serial not in sonde_altitudes_dict:
-                    sonde_altitudes_dict[serial] = {
-                        'serial': serial,
-                        'altitude': alt,
-                        'sonde_type': sonde_type
-                    }
-                # DO NOT add to last frame altitude - only show sondes with logfiles
-                # This prevents showing identical first/last values for sondes without logfiles
+            if serial and _finite(alt) and serial not in sonde_altitudes_dict:
+                sonde_altitudes_dict[serial] = {
+                    'serial': serial, 'altitude': alt,
+                    'sonde_type': sonde.get('sonde_type', 'Unknown')
+                }
 
-        # Convert to lists
         sonde_altitudes = list(sonde_altitudes_dict.values())
         last_sonde_altitudes = list(last_sonde_altitudes_dict.values())
 
-        # Create RSSI timeline (RSSI values with timestamps)
-        rssi_timeline = []
-        for sonde in sonde_events:
-            if sonde.get('rssi') is not None:
-                rssi_timeline.append({
-                    'timestamp': sonde.get('timestamp'),
-                    'rssi': sonde.get('rssi'),
-                    'serial': sonde.get('serial')
-                })
+        rssi_timeline = [
+            {'timestamp': s.get('timestamp'), 'rssi': s.get('rssi'), 'serial': s.get('serial')}
+            for s in sonde_events if s.get('rssi') is not None
+        ]
 
-        # Get today's frame count from frames_by_day (using 'today' calculated earlier)
         frames_today = frames_by_day.get(today, 0)
 
         return {
@@ -2903,16 +3092,19 @@ class WebUI:
             'frequencies': frequencies_with_dates,
             'sonde_altitudes': sonde_altitudes,
             'last_sonde_altitudes': last_sonde_altitudes,
+            'activity_logs': activity_logs,
             'statistics': {
                 'total_sondes': total_sondes,
-                'total_decoder_starts': len([e for e in decoder_events if e['event'] == 'decoder_start']),
+                'total_decoder_starts': len([e for e in decoder_events if e.get('event') == 'decoder_start']),
                 'avg_rssi': round(avg_rssi, 1),
                 'avg_sats': round(avg_sats, 1),
                 'total_frames': frames_today,
                 'total_frames_from_stopped': total_frames_from_stopped,
                 'recorded_days': recorded_days,
                 'max_sondes_per_day': max_sondes_per_day,
-                'max_sondes_date': max_sondes_date
+                'max_sondes_date': max_sondes_date,
+                'backfilled_sondes': backfilled,
+                'sonde_logfiles': len(sonde_files),
             }
         }
 
@@ -3001,12 +3193,10 @@ class WebUI:
         except Exception as e:
             self.logger.error(f"Error applying logging levels: {e}")
     
-    def set_components(self, spectrum_analyzer=None, decoder_manager=None, flux242_receiver=None,
-                       ka9q_receiver=None, mqtt_output=None, sondehub_output=None):
+    def set_components(self, decoder_manager=None, ka9q_receiver=None, mqtt_output=None,
+                       sondehub_output=None):
         """Set references to other components for health monitoring"""
-        self.spectrum_analyzer = spectrum_analyzer
         self.decoder_manager = decoder_manager
-        self.flux242_receiver = flux242_receiver
         self.ka9q_receiver = ka9q_receiver
         self.mqtt_output = mqtt_output
         self.sondehub_output = sondehub_output
@@ -3047,390 +3237,6 @@ class WebUI:
         except Exception:
             return {'enabled': False, 'available': False, 'state': 'disabled'}
 
-    # ------------------------------------------------------------------ #
-    #  System configuration diagnostics (System configuration modal)     #
-    # ------------------------------------------------------------------ #
-    def _bin_runs(self, path: str) -> bool:
-        """True if an executable at `path` runs and emits any usage/help output
-        (the field-broken dft_detect binary printed nothing at all)."""
-        try:
-            for args in (['--help'], []):
-                r = subprocess.run([path] + args, capture_output=True,
-                                   text=True, timeout=6)
-                if (r.stdout or '') + (r.stderr or ''):
-                    return True
-            return False
-        except Exception:
-            return False
-
-    def _decoder_dir(self) -> str:
-        cfg = (self.config.get('decoders', {}) or {})
-        d = str(cfg.get('rs1729_path') or './decoders/rs1729')
-        return os.path.abspath(os.path.join(os.getcwd(), d))
-
-    def _system_config_check(self) -> dict:
-        """Collect the installation/config checks shown in the modal. Each entry
-        is {label, status: ok|warn|fail|info, detail}. Never raises per-check —
-        a failed probe becomes a 'warn'/'fail' row, not a 500."""
-        cfg = self.config or {}
-        dec_dir = self._decoder_dir()
-
-        def entry(label, status, detail, kind=None, dot=None, sonde=None):
-            e = {'label': label, 'status': status, 'detail': detail}
-            if kind:
-                e['kind'] = kind
-            if dot:
-                e['dot'] = dot
-            if sonde:
-                e['sonde'] = sonde
-            return e
-
-        g_install, g_config, g_upload = [], [], []
-
-        # =====================================================================
-        #  GROUP 1 — INSTALLATION
-        # =====================================================================
-        cfg_file = os.path.abspath(os.path.join(os.getcwd(), 'config.yaml'))
-        have_cfg = os.path.isfile(cfg_file)
-        have_decdir = os.path.isdir(dec_dir)
-        in_venv = (sys.prefix != getattr(sys, 'base_prefix', sys.prefix))
-        venv_dir = os.path.abspath(os.path.join(os.getcwd(), 'venv'))
-        have_venv = in_venv or os.path.isdir(venv_dir)
-        install_ok = have_cfg and have_decdir and have_venv
-        g_install.append(entry(
-            'Installation completed', 'ok' if install_ok else 'warn',
-            'config.yaml, decoders/rs1729 and Python venv present'
-            if install_ok else
-            f"missing: {', '.join(x for x, ok in (('config.yaml', have_cfg), ('decoders/rs1729', have_decdir), ('venv', have_venv)) if not ok)}"))
-
-        # install_softchain executed? (its binaries present + run)
-        dft = os.path.join(dec_dir, 'dft_detect')
-        fsk = os.path.join(dec_dir, 'fsk_demod')
-        rs41 = os.path.join(dec_dir, 'rs41mod')
-        dft_ok = os.path.isfile(dft) and self._bin_runs(dft)
-        fsk_ok = os.path.isfile(fsk) and self._bin_runs(fsk)
-        softchain_ok = dft_ok and fsk_ok
-        g_install.append(entry(
-            'install_softchain executed',
-            'ok' if softchain_ok else ('warn' if (os.path.isfile(dft) or os.path.isfile(fsk)) else 'fail'),
-            f"binaries in {os.path.relpath(dec_dir, os.getcwd())}"
-            if softchain_ok else 'run scripts/install_softchain.sh'))
-        g_install.append(entry(
-            '  └ dft_detect', 'ok' if dft_ok else ('warn' if os.path.isfile(dft) else 'fail'),
-            'runs and produces output' if dft_ok else
-            ('present but no output (rebuild)' if os.path.isfile(dft) else 'not installed')))
-        g_install.append(entry(
-            '  └ fsk_demod', 'ok' if fsk_ok else ('warn' if os.path.isfile(fsk) else 'fail'),
-            'runs and prints usage' if fsk_ok else
-            ('present but no output (rebuild)' if os.path.isfile(fsk) else 'not installed')))
-        softin = False
-        if os.path.isfile(rs41):
-            try:
-                r = subprocess.run([rs41, '--help'], capture_output=True, text=True, timeout=6)
-                softin = '--softin' in ((r.stdout or '') + (r.stderr or ''))
-            except Exception:
-                softin = False
-        g_install.append(entry(
-            '  └ softin support', 'ok' if softin else ('warn' if os.path.isfile(rs41) else 'fail'),
-            'rs41mod accepts --softin (soft-bit chain usable)' if softin else
-            ('rs41mod present but no --softin (old build)' if os.path.isfile(rs41) else 'rs41mod not installed')))
-
-        # Python venv
-        g_install.append(entry(
-            'Python venv', 'ok' if have_venv else 'warn',
-            f"running in venv ({sys.prefix})" if in_venv else
-            (f"venv dir present ({os.path.relpath(venv_dir, os.getcwd())})" if os.path.isdir(venv_dir) else 'no venv detected')))
-
-        # MQTT client library
-        try:
-            import paho.mqtt  # noqa: F401
-            paho_ver = getattr(__import__('paho.mqtt', fromlist=['__version__']), '__version__', '?')
-            g_install.append(entry('MQTT client library', 'ok', f"paho-mqtt {paho_ver} installed"))
-        except Exception:
-            g_install.append(entry('MQTT client library', 'warn', 'paho-mqtt not installed (pip install paho-mqtt)'))
-
-        # config.yaml valid (parses)
-        cfg_status, cfg_detail = 'ok', f"parsed OK ({os.path.relpath(cfg_file, os.getcwd())})"
-        try:
-            import yaml
-            if have_cfg:
-                with open(cfg_file, 'r', encoding='utf-8') as f:
-                    yaml.safe_load(f)
-            else:
-                cfg_status, cfg_detail = 'warn', 'config.yaml not found in working directory'
-        except Exception as e:
-            cfg_status, cfg_detail = 'fail', f"YAML parse error: {e}"
-        g_install.append(entry('config.yaml valid', cfg_status, cfg_detail))
-
-        # Airspy support (install-time SDR capability)
-        airspy_cfg = bool((cfg.get('sdr', {}) or {}).get('airspy_support', False))
-        airspy_bin = shutil.which('airspy_rx') is not None
-        g_install.append(entry(
-            'Airspy support',
-            'ok' if (airspy_cfg and airspy_bin) else ('warn' if (airspy_cfg or airspy_bin) else 'info'),
-            f"sdr.airspy_support={airspy_cfg}; airspy_rx {'found' if airspy_bin else 'not found'} in PATH"))
-
-        # =====================================================================
-        #  GROUP 2 — CONFIGURATION
-        # =====================================================================
-        sdr = (cfg.get('sdr', {}) or {})
-        sdr_type = str(sdr.get('type', 'rtlsdr'))
-        det = (cfg.get('detection', {}) or {})
-
-        # Per-device live worker status (state + decoded sonde + active freq).
-        ws_map = {}
-        dm = getattr(self, 'decoder_manager', None)
-        if dm is not None and hasattr(dm, 'get_worker_status'):
-            try:
-                for ws in dm.get_worker_status():
-                    ws_map[ws.get('serial')] = ws
-            except Exception:
-                pass
-        connected = None
-        if sdr_type == 'rtlsdr':
-            try:
-                connected = self._get_connected_rtlsdr_serials()
-            except Exception:
-                connected = None
-
-        def _recv_row(serial, center_hz, mode):
-            """Build a receiver entry with a colored status dot + decoded sonde,
-            mirroring the SDR Devices panel."""
-            ws = ws_map.get(serial) or {}
-            state = ws.get('state')
-            sonde = ws.get('sonde_type')
-            present = (serial in connected) if connected is not None else True
-            # Active-decode frequency label if we have one, else configured center.
-            flabel = ws.get('freq_label')
-            if not flabel and ws.get('frequency'):
-                flabel = f"{ws['frequency']/1e6:.3f} MHz"
-            if not flabel:
-                flabel = f"{center_hz/1e6:.3f} MHz"
-            if state == 'decoding':
-                dot, st, sd = 'green', 'ok', 'decoding'
-            elif state == 'scanning':
-                dot, st, sd = 'blue', 'ok', 'scanning'
-            elif state == 'idle':
-                dot, st, sd = 'grey', 'info', 'idle'
-            elif not present:
-                dot, st, sd = 'red', 'warn', 'not detected'
-            else:
-                dot, st, sd = 'green', 'ok', 'connected'
-            if state == 'decoding' and sonde:
-                detail = f"{flabel} · {sonde} · {sd}"
-            else:
-                detail = f"{flabel} · {mode} · {sd}"
-            return entry(f"  • {serial}", st, detail, kind='receiver', dot=dot,
-                         sonde=(sonde if state == 'decoding' else None))
-
-        recv_rows = []
-        if sdr_type == 'rtlsdr':
-            for d in ((sdr.get('rtlsdr', {}) or {}).get('devices', []) or []):
-                recv_rows.append(_recv_row(str(d.get('serial', '?')),
-                                           int(d.get('center_freq', 0)),
-                                           d.get('decoder_mode', 'legacy')))
-        elif sdr_type == 'airspy':
-            a = (sdr.get('airspy', {}) or {})
-            recv_rows.append(_recv_row(f"Airspy {a.get('serial') or '(auto)'}",
-                                       int(a.get('center_freq', 0)),
-                                       a.get('decode_mode', 'legacy')))
-        elif sdr_type == 'ka9q':
-            k = (sdr.get('ka9q', {}) or {})
-            recv_rows.append(entry(
-                f"  • KA9Q {k.get('radio_hostname', '?')}", 'ok',
-                f"grp {k.get('multicast_group', '?')}:{k.get('port', '?')} · max {k.get('max_channels', '?')} ch",
-                kind='receiver', dot='green'))
-        elif sdr_type == 'flux242':
-            fx = (sdr.get('flux242', {}) or {})
-            recv_rows.append(entry("  • Flux242", 'ok',
-                                   f"{int(fx.get('center_freq', 0))/1e6:.3f} MHz",
-                                   kind='receiver', dot='green'))
-
-        g_config.append(entry(f"Configured receivers ({sdr_type})",
-                              'ok' if recv_rows else 'warn',
-                              f"{len(recv_rows)} configured" if recv_rows else 'none configured'))
-        g_config.extend(recv_rows)
-
-        # Scanner mode / status (+ scan frequency range)
-        scanner = (det.get('scanner', {}) or {})
-        backend = str(scanner.get('backend', 'welch')).lower()
-        if backend == 'rtl_power':
-            lo, hi = scanner.get('band_start_hz'), scanner.get('band_stop_hz')
-        else:
-            fr = det.get('freq_ranges') or []
-            lo = min((r[0] for r in fr if len(r) >= 2), default=None)
-            hi = max((r[1] for r in fr if len(r) >= 2), default=None)
-        rng = f" · range {lo/1e6:.2f} - {hi/1e6:.2f} MHz" if (lo and hi) else ''
-        if backend == 'rtl_power':
-            rp = str(scanner.get('rtl_power_path', 'rtl_power'))
-            have_rp = shutil.which(rp) is not None
-            g_config.append(entry(
-                'Scanner mode', 'ok' if have_rp else 'warn',
-                ('rtl_power full-band sweep' if have_rp
-                 else f"rtl_power set but '{rp}' not found — falls back to welch") + rng))
-        else:
-            g_config.append(entry('Scanner mode', 'ok', 'welch per-device segment scan' + rng))
-        if sdr_type == 'ka9q':
-            sm = bool((sdr.get('ka9q', {}) or {}).get('scanning_mode', False))
-            g_config.append(entry('  • KA9Q scanning', 'ok' if sm else 'info',
-                                  'DFT spectrum scanning enabled' if sm else 'disabled (static channels)'))
-
-        # Band sweep
-        bs = (det.get('band_sweep', {}) or {})
-        bs_on = bool(bs.get('enabled', False))
-        if bs_on:
-            bs_detail = (f"enabled {bs.get('band_min_hz', 0)/1e6:.1f}-{bs.get('band_max_hz', 0)/1e6:.1f} MHz, "
-                         f"hop after {bs.get('dwell_empty_cycles', '?')} empty scans")
-            if backend == 'rtl_power':
-                bs_detail += ' (ignored in rtl_power mode)'
-        else:
-            bs_detail = 'disabled (static center per device)'
-        g_config.append(entry('Band sweep', 'ok' if bs_on else 'info', bs_detail))
-
-        # Supported sonde types
-        try:
-            from ..decoders.rs1729_decoder import RS1729Decoder
-            type_map = RS1729Decoder.DECODER_MAP
-        except Exception:
-            type_map = {'RS41': 'rs41mod', 'RS92': 'rs92mod', 'DFM': 'dfm09mod',
-                        'M10': 'm10mod', 'M20': 'm20mod', 'iMet': 'imet54mod',
-                        'LMS6': 'lms6mod', 'MRZ': 'mrzmod'}
-        present = [t for t, b in type_map.items() if os.path.isfile(os.path.join(dec_dir, b))]
-        g_config.append(entry(
-            'Supported sonde types',
-            'ok' if present else 'warn',
-            f"decoders present: {', '.join(present)}" if present else
-            f"none of {', '.join(type_map)} found in {os.path.relpath(dec_dir, os.getcwd())}"))
-
-        # soft_decode
-        soft_on = bool((cfg.get('decoders', {}) or {}).get('soft_decode', False))
-        if soft_on:
-            usable = fsk_ok and softin
-            g_config.append(entry(
-                'soft_decode', 'ok' if usable else 'warn',
-                'ON — fsk_demod soft-bit chain' if usable else
-                'ON but fsk_demod/softin missing → falls back to direct --IQ'))
-        else:
-            g_config.append(entry('soft_decode', 'info', 'OFF — direct --IQ decode chain (default)'))
-
-        # USB recovery
-        rec = (cfg.get('recovery', {}) or {})
-        usb_on = bool(rec.get('usb_reset_on_wedge', False))
-        g_config.append(entry(
-            'USB recovery', 'ok' if usb_on else 'info',
-            (f"reset-on-wedge on (settle {rec.get('usb_reset_settle_s', '?')}s, "
-             f"max {rec.get('usb_reset_max_attempts', '?')} attempts)")
-            if usb_on else 'reset-on-wedge off'))
-
-        # SNR live values
-        live_snr = bool((cfg.get('decoders', {}) or {}).get('live_signal_metrics', False))
-        airspy_active = (sdr_type == 'airspy')
-        g_config.append(entry(
-            'SNR live values',
-            'ok' if (live_snr or airspy_active) else 'info',
-            'active (decoders.live_signal_metrics: true)' if live_snr else
-            ('active (Airspy provides per-frame RSSI/SNR)' if airspy_active else
-             'off (decoders.live_signal_metrics: false — one-time scan value)')))
-
-        # RS41 fallback (full dft_detect classification)
-        fastpath = bool(det.get('rs41_fastpath', False))
-        g_config.append(entry(
-            'RS41 fallback (full dft_detect)',
-            'ok' if not fastpath else 'info',
-            'ACTIVE — every candidate classified by dft_detect (rs41_fastpath: false)'
-            if not fastpath else 'INACTIVE — rs41_fastpath: true (bandwidth fast-path in use)'))
-
-        # Sonde retention on map
-        retention = (cfg.get('webui', {}) or {}).get('sonde_retention_time',
-                     (cfg.get('output', {}) or {}).get('sonde_retention_time'))
-        if retention is None:
-            g_config.append(entry('Sonde retention time', 'info', 'not set (default)'))
-        else:
-            try:
-                secs = int(retention)
-                g_config.append(entry('Sonde retention time', 'ok',
-                                      f"{secs} s ({secs/3600:.1f} h) kept on map after last frame"))
-            except (TypeError, ValueError):
-                g_config.append(entry('Sonde retention time', 'warn', f"invalid value: {retention!r}"))
-
-        # =====================================================================
-        #  GROUP 3 — UPLOAD / DOWNLOAD
-        # =====================================================================
-        # UDP JSON output
-        udp = ((cfg.get('output', {}) or {}).get('udp', {}) or {})
-        udp_on = bool(udp.get('enabled', False))
-        g_upload.append(entry(
-            'UDP output', 'ok' if udp_on else 'info',
-            f"enabled → {udp.get('host', '127.0.0.1')}:{udp.get('port', '?')} (JSON)"
-            if udp_on else 'disabled'))
-
-        # MQTT upload
-        mqtt_cfg = ((cfg.get('openwx', {}) or {}).get('mqtt', {}) or {})
-        mqtt_enabled = bool(mqtt_cfg.get('enabled', False))
-        mqtt_server = str(mqtt_cfg.get('server', '') or '')
-        mqtt_port = mqtt_cfg.get('port', '')
-        mqtt_state = self._get_mqtt_health().get('status', 'unknown')
-        mqtt_target = f", server {mqtt_server}:{mqtt_port}" if mqtt_server else ''
-        g_upload.append(entry(
-            'MQTT upload',
-            'ok' if (mqtt_enabled and mqtt_state in ('connected', 'ok', 'running')) else ('info' if not mqtt_enabled else 'warn'),
-            f"enabled={mqtt_enabled}, status={mqtt_state}{mqtt_target}"))
-
-        # SondeHub upload
-        sh_enabled = bool((cfg.get('sondehub', {}) or {}).get('enabled', False))
-        sh_state = self._get_sondehub_health().get('status', 'unknown')
-        g_upload.append(entry(
-            'SondeHub upload',
-            'ok' if (sh_enabled and sh_state in ('connected', 'ok', 'running', 'active', 'uploading')) else ('info' if not sh_enabled else 'warn'),
-            f"enabled={sh_enabled}, status={sh_state}"))
-
-        # RS92 ephemeris
-        eph = self._get_ephemeris_health()
-        if not eph.get('enabled'):
-            g_upload.append(entry('RS92 ephemeris', 'info', 'download disabled (rs92.ephemeris_download: false)'))
-        else:
-            g_upload.append(entry(
-                'RS92 ephemeris',
-                'ok' if eph.get('available') else 'warn',
-                f"{eph.get('state', '?')}" + (f" — {eph.get('file')}" if eph.get('file') else '')))
-
-        # Telemetry (anonymous install counter) — shows the current install ID
-        tel = (cfg.get('telemetry', {}) or {})
-        tel_on = bool(tel.get('enabled', False))
-        if tel_on:
-            install_id = ''
-            try:
-                iid_path = os.path.join(os.getcwd(), 'data', '.install_id')
-                if os.path.isfile(iid_path):
-                    with open(iid_path, 'r', encoding='utf-8') as f:
-                        install_id = f.read().strip()
-            except Exception:
-                install_id = ''
-            tel_detail = f"enabled — install ID {install_id}" if install_id else \
-                'enabled — install ID not yet generated'
-        else:
-            tel_detail = 'disabled (no anonymous install counter)'
-        g_upload.append(entry('Telemetry (install counter)',
-                              'ok' if tel_on else 'info', tel_detail))
-
-        groups = [
-            {'name': 'Installation', 'checks': g_install},
-            {'name': 'Configuration', 'checks': g_config},
-            {'name': 'Upload / Download', 'checks': g_upload},
-        ]
-        checks = [c for g in groups for c in g['checks']]
-        ok = sum(1 for c in checks if c['status'] == 'ok')
-        warn = sum(1 for c in checks if c['status'] == 'warn')
-        fail = sum(1 for c in checks if c['status'] == 'fail')
-        return {
-            'groups': groups,
-            'checks': checks,   # flat list kept for backward compatibility
-            'summary': {'ok': ok, 'warn': warn, 'fail': fail, 'total': len(checks)},
-            'version': __version__,
-            'station': str((cfg.get('station', {}) or {}).get('callsign', '') or ''),
-            'generated': datetime.utcnow().isoformat() + 'Z',
-        }
-
     def _get_connected_rtlsdr_serials(self) -> Set[str]:
         """Return set of serial numbers for physically connected RTL-SDR devices.
         Result is cached for 10 seconds to avoid hammering rtl_test."""
@@ -3439,17 +3245,11 @@ class WebUI:
         if now - getattr(self, '_connected_serials_ts', 0) < 10:
             return self._connected_serials_cache
         try:
-            result = subprocess.run(
-                ['rtl_test', '-t'],
-                capture_output=True, text=True, timeout=4
-            )
-            serials: Set[str] = set()
-            for line in (result.stdout + result.stderr).splitlines():
-                # Format: "  0:  RTLSDR3, DL2MF_SDR3 0.0ppm, SN: MF20003"
-                if 'SN:' in line:
-                    sn = line.split('SN:')[-1].strip()
-                    if sn:
-                        serials.add(sn)
+            # owxrx --list (Windows and Linux), rtl_test -t as the Linux fallback
+            owxrx_path = (self.config.get('decoding', {}) or {}).get('owxrx_path')
+            serials = connected_rtlsdr_serials(owxrx_path)
+            if serials is None:
+                return None
             self._connected_serials_cache = serials
             self._connected_serials_ts = now
             return serials
@@ -3524,6 +3324,15 @@ class WebUI:
         
         return receivers
     
+    @staticmethod
+    def _kindle_last_good(points: list, key: str, default=0, depth: int = 60):
+        """Newest non-None value of key in the last depth telemetry points."""
+        for p in reversed(points[-depth:]):
+            v = p.get(key)
+            if v is not None:
+                return v
+        return default
+
     def _get_active_sondes_for_dashboard(self) -> List[Dict]:
         """Gather active sonde telemetry for Kindle dashboard.
         
@@ -3561,24 +3370,26 @@ class WebUI:
                     # If datetime parsing fails, skip this sonde
                     continue
                 
-                # Extract relevant data using correct field names from to_dict()
+                # Fields can be None (rejected position jump, frames reloaded
+                # from logs): use the last value that is set.
+                good = lambda k, d=0: self._kindle_last_good(telemetry_list, k, d)
                 sondes.append({
                     'serial': serial,
                     'type': latest.get('type', '?'),
-                    'frequency': latest.get('frequency', 0) * 1e6,  # Convert MHz to Hz
-                    'altitude': latest.get('alt', 0),
-                    'latitude': latest.get('lat', 0),
-                    'longitude': latest.get('lon', 0),
-                    'temperature': latest.get('temp'),
-                    'humidity': latest.get('humidity'),
-                    'pressure': latest.get('pressure'),
-                    'velocity_v': latest.get('vel_v', 0),
-                    'velocity_h': latest.get('vel_h', 0),
-                    'heading': latest.get('heading', 0),
-                    'battery': latest.get('batt', 0),
-                    'sats': latest.get('sats', 0),
-                    'snr': latest.get('snr', 0),
-                    'rssi': latest.get('rssi', 0),
+                    'frequency': (latest.get('frequency') or 0) * 1e6,  # MHz -> Hz
+                    'altitude': good('alt'),
+                    'latitude': good('lat'),
+                    'longitude': good('lon'),
+                    'temperature': good('temp', None),
+                    'humidity': good('humidity', None),
+                    'pressure': good('pressure', None),
+                    'velocity_v': good('vel_v'),
+                    'velocity_h': good('vel_h'),
+                    'heading': good('heading'),
+                    'battery': good('batt'),
+                    'sats': good('sats'),
+                    'snr': good('snr'),
+                    'rssi': good('rssi'),
                     'last_update': last_update,
                 })
         
@@ -3775,6 +3586,7 @@ class WebUI:
                 'lon': lon,
                 'alt': info.get('alt'),
                 'battery': info.get('battery'),
+                'frequency': info.get('frequency'),
                 'filename': fname,   # lets the popup load this sonde's history
                 'last_seen': datetime.utcfromtimestamp(mtime).isoformat() + 'Z',
                 # distance_km is now the height-aware 3D slant range.
@@ -3794,7 +3606,7 @@ class WebUI:
         Log blocks use lines like 'Position: <lat>, <lon>' and 'Altitude: <a> m';
         the header line 'Sonde: <serial> (<type>)' carries the type."""
         info: dict = {'lat': None, 'lon': None, 'alt': None, 'type': None,
-                      'battery': None}
+                      'battery': None, 'frequency': None}
         try:
             with open(path, 'r', errors='ignore') as f:
                 head = f.readline() + f.readline() + f.readline()
@@ -3819,6 +3631,11 @@ class WebUI:
         for am in re.finditer(r'Altitude:\s*([+-]?\d+(?:\.\d+)?)\s*m', tail):
             try:
                 info['alt'] = float(am.group(1))
+            except ValueError:
+                pass
+        for fm in re.finditer(r'Frequency:\s*(\d+(?:\.\d+)?)\s*MHz', tail):
+            try:
+                info['frequency'] = float(fm.group(1))
             except ValueError:
                 pass
         for bm in re.finditer(r'Battery:\s*([+-]?\d+(?:\.\d+)?)\s*V', tail):
@@ -4004,9 +3821,9 @@ class WebUI:
                             
                     elif line.startswith('Velocity H/V:'):
                         try:
-                            parts = line.split(':', 1)[1].strip().split('/')
+                            parts = line.split(':', 1)[1].replace('m/s', '').strip().split('/')
                             sonde_data['velocity_h'] = float(parts[0].strip())
-                            sonde_data['velocity_v'] = float(parts[1].replace('m/s', '').strip())
+                            sonde_data['velocity_v'] = float(parts[1].strip())
                         except Exception:
                             pass
                             
@@ -4076,16 +3893,14 @@ class WebUI:
                 system_info['cpu_percent'] = psutil.cpu_percent(interval=0.1)
                 system_info['memory_percent'] = psutil.virtual_memory().percent
             else:
-                # Fallback: read uptime from /proc (Linux only)
-                try:
-                    with open('/proc/uptime', 'r') as f:
-                        uptime_seconds = float(f.readline().split()[0])
-                        system_info['uptime_seconds'] = uptime_seconds
-                except:
-                    system_info['uptime_seconds'] = 0
+                # Fallback without psutil: /proc/uptime (Linux), GetTickCount64 (Windows)
+                system_info['uptime_seconds'] = host_uptime_seconds()
                 
                 system_info['cpu_percent'] = 0
                 system_info['memory_percent'] = 0
+                if IS_ANDROID:      # no psutil: this process's CPU, RAM from /proc/meminfo
+                    system_info['cpu_percent'] = process_cpu_percent()
+                    system_info['memory_percent'] = host_memory_percent() or 0
         except Exception as e:
             self.logger.error(f"Error gathering system info: {e}")
             system_info = {
@@ -4107,22 +3922,48 @@ class WebUI:
             daemon=True
         )
         self.server_thread.start()
+
+        if self.restore_on_start:
+            threading.Thread(target=self._restore_recent_sondes, name='webui-restore',
+                             daemon=True).start()
         
         self.logger.info(f"Web UI started at http://{self.host}:{self.port}")
+        try:
+            self._report_service().start()      # automatic SIGINT RX reports (sigint_report)
+        except Exception as e:
+            self.logger.warning(f"SIGINT report scheduler not started: {e}")
     
     def _run_server(self):
-        """Run Flask server"""
+        """Run Flask server (the werkzeug server app.run() uses, kept so stop()
+        can shut it down: Android restarts the gateway inside its process)."""
+        from werkzeug.serving import make_server
         # Disable Flask's default logger
         log = logging.getLogger('werkzeug')
         log.setLevel(logging.WARNING)
-        
-        self.app.run(
-            host=self.host,
-            port=self.port,
-            debug=self.config['webui']['debug'],
-            use_reloader=False,
-            threaded=True
-        )
+
+        self.app.debug = bool(self.config['webui'].get('debug', False))
+        try:
+            self._server = make_server(self.host, self.port, self.app, threaded=True)
+        except Exception as e:
+            self.logger.error(f"Web UI cannot listen on {self.host}:{self.port}: {e}")
+            return
+        self._server.serve_forever()
+
+    def stop(self):
+        """Stop the Flask server and the SIGINT report scheduler. On Linux and
+        Windows the process exits right after; Android starts a new WebUI."""
+        server = getattr(self, '_server', None)
+        self._server = None
+        if server is not None:
+            try:
+                server.shutdown()
+                server.server_close()
+            except Exception as e:
+                self.logger.warning(f"Web UI stop: {e}")
+        try:
+            reset_report_service()
+        except Exception as e:
+            self.logger.debug(f"SIGINT report scheduler stop: {e}")
     
     def _is_valid_serial(self, serial: str) -> bool:
         """Check if serial number is valid and fully decoded"""
@@ -4145,8 +3986,239 @@ class WebUI:
         
         return True
     
+    # --- 2.0.16.030: web UI state across a service restart -------------------
+
+    def _ui_state(self) -> dict:
+        return {
+            'saved': datetime.utcnow().isoformat() + 'Z',
+            'total_frames': int(self.total_frames_received),
+            'total_sondes': int(self.total_sondes_received),
+            'today_frames': int(self._today_frames),
+            'today_date': self._today_frames_date,
+            'active_frequencies': sorted(float(f) for f in self.active_frequencies if f),
+        }
+
+    def _save_ui_state(self, force: bool = False):
+        """Write counters + active frequencies (atomic, throttled to 15 s).
+        Callers may hold self.lock (it is not taken here)."""
+        if not getattr(self, 'restore_on_start', False):
+            return
+        now = time.time()
+        if not force and now - self._ui_state_saved < 15:
+            return
+        self._ui_state_saved = now
+        try:
+            state = self._ui_state()
+            os.makedirs(os.path.dirname(self._ui_state_path), exist_ok=True)
+            tmp = self._ui_state_path + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(state, f)
+            os.replace(tmp, self._ui_state_path)
+        except Exception as e:
+            self.logger.debug(f'UI state not saved: {e}')
+
+    def _load_ui_state(self):
+        """Restore frame counters and the Frequencies tile from the last run."""
+        try:
+            with open(self._ui_state_path, 'r', encoding='utf-8') as f:
+                st = json.load(f)
+        except FileNotFoundError:
+            return
+        except Exception as e:
+            self.logger.warning(f'UI state not restored: {e}')
+            return
+        try:
+            self.total_frames_received += int(st.get('total_frames', 0) or 0)
+            self.total_sondes_received += int(st.get('total_sondes', 0) or 0)
+            if st.get('today_date') == self._today_frames_date:
+                self._today_frames += int(st.get('today_frames', 0) or 0)
+            for fr in st.get('active_frequencies') or []:
+                try:
+                    if float(fr) > 0:
+                        self.active_frequencies.add(float(fr))
+                except (TypeError, ValueError):
+                    pass
+            self.logger.info(f"Restored UI state from {st.get('saved', '?')}: "
+                             f"{self.total_frames_received} frames, "
+                             f"{len(self.active_frequencies)} frequencies")
+        except Exception as e:
+            self.logger.warning(f'UI state not restored: {e}')
+
+    def _restore_recent_sondes(self):
+        """Reload sondes heard within webui.sonde_retention_time before a restart
+        from their logfiles (track, last values), so the map, the Active
+        Radiosondes list and the Frequencies tile show the gateway's state again.
+        A sonde that is received again meanwhile is left as add_telemetry built it."""
+        log_dir = os.path.join('data', 'logs')
+        try:
+            window = float(self.sonde_retention_time)
+            now = time.time()
+            latest: Dict[str, tuple] = {}
+            for name in os.listdir(log_dir):
+                m = self._SONDE_LOG_RE.match(name)
+                if not m:
+                    continue
+                path = os.path.join(log_dir, name)
+                try:
+                    mtime = os.path.getmtime(path)
+                except OSError:
+                    continue
+                if now - mtime > window:
+                    continue
+                serial = m.group('serial')
+                if serial not in latest or name > latest[serial][1]:
+                    latest[serial] = (path, name)
+        except FileNotFoundError:
+            return
+        except Exception as e:
+            self.logger.warning(f'Sonde restore: {e}')
+            return
+
+        restored, points = 0, 0
+        for serial, (path, _name) in sorted(latest.items()):
+            try:
+                if not self._is_valid_serial(serial):
+                    continue
+                with self.lock:
+                    if serial in self.sondes:
+                        continue
+                detail = self._logfile_type(path) or ''
+                base = self._base_sonde_type(detail) or self._guess_sonde_type_from_serial(serial)
+                history = self._load_history_from_log(path, serial, base, keep_time=True)
+                if not history:
+                    continue
+                last_t = history[-1].get('reception_time') or ''
+                try:
+                    age = (datetime.utcnow() - datetime.fromisoformat(last_t.rstrip('Z'))).total_seconds()
+                except ValueError:
+                    age = 0
+                if age > window:
+                    continue
+                for pnt in history:
+                    sub = pnt.get('subtype') or (detail if detail and detail != base else None)
+                    if sub and sub != base:
+                        pnt['subtype'] = sub
+                    else:
+                        pnt.pop('subtype', None)
+                with self.lock:
+                    if serial in self.sondes:      # received meanwhile
+                        continue
+                    self.sondes[serial] = history
+                    self.sonde_logfiles.setdefault(serial, path)
+                    self.sonde_frame_counts[serial] = len(history)
+                    freq = history[-1].get('frequency')
+                    if freq:
+                        self.active_frequencies.add(float(round(float(freq) * 1e6)))
+                restored += 1
+                points += len(history)
+            except Exception as e:
+                self.logger.warning(f'Sonde restore {serial}: {e}')
+        if restored:
+            self.logger.info(f'Restored {restored} recent sondes ({points} track points) '
+                             f'from logfiles after start')
+
+    @staticmethod
+    def _cfg_bool(v) -> bool:
+        """YAML / string config flag ('false', 'no', '0', 'off' = False)."""
+        if isinstance(v, str):
+            return v.strip().lower() not in ('0', 'false', 'no', 'off', '')
+        return bool(v)
+
+    @staticmethod
+    def _alt_profile(points, n=60):
+        """Flight profile for the Sondeview sidebar (2.0.17.002): [[epoch_s, alt_m], ...],
+        at most n points evenly spread over the frames that have an altitude."""
+        pts = [p for p in points if p.get('alt') is not None]
+        if not pts:
+            return []
+        if len(pts) > n:
+            step = (len(pts) - 1) / (n - 1)
+            pts = [pts[round(i * step)] for i in range(n)]
+        out = []
+        for p in pts:
+            ts = str(p.get('timestamp') or p.get('reception_time') or '')
+            try:
+                dt = datetime.fromisoformat(ts.replace('Z', '+00:00'))
+                if dt.tzinfo is None:
+                    t = int((dt - datetime(1970, 1, 1)).total_seconds())
+                else:
+                    t = int(dt.timestamp())
+                out.append([t, int(round(float(p['alt'])))])
+            except (ValueError, TypeError):
+                continue
+        return out
+
+    @staticmethod
+    def _burst_point(points, drop_m=300.0):
+        """Burst point for the map's burst marker (2.0.17.005): the highest
+        positioned frame, once a later frame is drop_m below it (same rule as
+        map.openwx.de, OWX_BURST_DROP 300 m). None while still ascending."""
+        best = None
+        for p in points:
+            try:
+                alt = float(p.get('alt'))
+            except (TypeError, ValueError):
+                continue
+            if not p.get('lat') or not p.get('lon') or not (-500 <= alt <= 50000):
+                continue
+            if best is None or alt > best[0]:
+                best = (alt, p)
+            elif alt <= best[0] - drop_m:
+                b = best[1]
+                return {'lat': b.get('lat'), 'lon': b.get('lon'), 'alt': best[0],
+                        'timestamp': b.get('timestamp'), 'frame': b.get('frame'),
+                        'frequency': b.get('frequency')}
+        return None
+
+    @staticmethod
+    def _current_burst_timer(points):
+        """Burst/kill timer countdown in seconds now (2.0.16.028), or None.
+
+        RS41 sends the countdown once per 51 frames (calibration row 0x32);
+        owxrx carries it on, rs1729 sends 'bt' (65535 = timer not active).
+        The last value within ~5 minutes is aged by the time since its frame."""
+        for p in reversed(points[-300:]):
+            bt = p.get('burst_timer')
+            if bt is None:
+                continue
+            try:
+                bt = int(bt)
+            except (TypeError, ValueError):
+                return None
+            if bt < 0 or bt >= 65535:
+                return None
+            try:
+                rt = str(p.get('reception_time') or '').rstrip('Z')
+                age = (datetime.utcnow() - datetime.fromisoformat(rt)).total_seconds() if rt else 0
+            except ValueError:
+                age = 0
+            if age > 300:
+                return None
+            return max(0, int(round(bt - max(0.0, age))))
+        return None
+
     def add_telemetry(self, telemetry: SondeTelemetry):
         """Add new telemetry data"""
+        try:
+            pos, vel = telemetry.position, telemetry.velocity
+            get_event_log(self.config).sonde_frame(
+                str(telemetry.serial or ''), str(telemetry.subtype or telemetry.sonde_type or ''),
+                float(telemetry.frequency or 0),
+                alt=getattr(pos, 'altitude', None), vel_v=getattr(vel, 'vertical_speed', None),
+                lat=getattr(pos, 'latitude', None), lon=getattr(pos, 'longitude', None),
+                device=str(telemetry.receiver_device or ''))
+        except Exception as e:
+            self.logger.debug(f'Event log: {e}')
+        try:
+            pos, vel = telemetry.position, telemetry.velocity
+            get_analysis(self.config).on_frame(
+                str(telemetry.serial or ''), str(telemetry.sonde_type or ''), str(telemetry.subtype or ''),
+                float(telemetry.frequency or 0), alt=getattr(pos, 'altitude', None),
+                vel_v=getattr(vel, 'vertical_speed', None), vel_h=getattr(vel, 'horizontal_speed', None),
+                encrypted=str(telemetry.subtype or '').upper().startswith('RS41-SGM'),
+                device=str(telemetry.receiver_device or ''))
+        except Exception as e:
+            self.logger.debug(f'Analysis: {e}')
         with self.lock:
             serial = telemetry.serial
             
@@ -4320,7 +4392,15 @@ class WebUI:
             
             # Remove old sondes (no data for 1 hour)
             self._cleanup_old_sondes()
+
+            # Counters + frequencies for a restart (at most every 15 s).
+            self._save_ui_state()
     
+    def _sonde_history(self, serial: str, n: int) -> list:
+        """Copy of the last n telemetry points of a sonde (thread-safe)."""
+        with self.lock:
+            return list(self.sondes.get(serial, [])[-n:]) if serial else []
+
     def _cleanup_old_sondes(self):
         """Remove sondes with no recent data (configurable retention time)"""
         current_time = datetime.utcnow()
@@ -4578,8 +4658,12 @@ class WebUI:
 
         return ''.join(lines)
 
-    def _load_history_from_log(self, logfile: str, serial: str, sonde_type: str) -> List[dict]:
-        """Load historical telemetry points from existing log for track continuity and Kindle graphs."""
+    def _load_history_from_log(self, logfile: str, serial: str, sonde_type: str,
+                               keep_time: bool = False) -> List[dict]:
+        """Load historical telemetry points from existing log for track continuity and Kindle graphs.
+
+        keep_time (2.0.16.030 restart restore): each point keeps its own frame
+        time as reception_time, so the retention cleanup ages it normally."""
         history: List[dict] = []
         try:
             if not os.path.exists(logfile):
@@ -4612,9 +4696,11 @@ class WebUI:
                         ts = None
                         if ' - ' in line:
                             ts = line.split(' - ', 1)[1].strip()
+                        fm = re.match(r'Frame\s+(\d+)', line)
                         current = {
                             'serial': serial,
                             'type': sonde_type,
+                            'frame': int(fm.group(1)) if fm else 0,
                             'lat': None,
                             'lon': None,
                             'alt': None,
@@ -4642,10 +4728,16 @@ class WebUI:
                         except Exception:
                             pass
                     elif line.startswith('Velocity H/V:'):
+                        # "Velocity H/V: 20.0/-5.3 m/s" (vel_v may be N/A). Strip the
+                        # unit before splitting: 'm/s' has a '/' of its own, which
+                        # made vel_v None for every restored point (2.0.16.031).
                         try:
-                            parts = line.split(':', 1)[1].strip().split('/')
-                            current['vel_h'] = float(parts[0].strip())
-                            current['vel_v'] = float(parts[1].replace('m/s', '').strip())
+                            payload = line.split(':', 1)[1].replace('m/s', '').strip()
+                            vh_s, vv_s = (payload.split('/', 1) + [''])[:2]
+                            current['vel_h'] = float(vh_s.strip())
+                            vv_s = vv_s.strip()
+                            if vv_s and vv_s.upper() != 'N/A':
+                                current['vel_v'] = float(vv_s)
                         except Exception:
                             pass
                     elif line.startswith('Heading:'):
@@ -4678,15 +4770,38 @@ class WebUI:
                             current['batt'] = float(line.split(':', 1)[1].replace('V', '').strip())
                         except Exception:
                             pass
+                    elif line.startswith('Temperature:'):
+                        try:
+                            current['temp'] = float(line.split(':', 1)[1].replace('°C', '').replace('C', '').strip())
+                        except Exception:
+                            pass
+                    elif line.startswith('Humidity:'):
+                        try:
+                            current['humidity'] = float(line.split(':', 1)[1].replace('%', '').strip())
+                        except Exception:
+                            pass
+                    elif line.startswith('Pressure:'):
+                        try:
+                            current['pressure'] = float(line.split(':', 1)[1].replace('hPa', '').strip())
+                        except Exception:
+                            pass
+                    elif line.startswith('Type:'):
+                        current['subtype'] = line.split(':', 1)[1].strip() or None
 
             if current.get('lat') is not None and current.get('lon') is not None:
                 history.append(dict(current))
+
+            # Restored track: implausible frames from older logs are dropped.
+            history = clean_points(history, self.config, t_key='timestamp', drop=True)
             
             # Add reception_time to all historical frames (set to current time when loaded)
             # This prevents immediate cleanup of archive data with old GPS timestamps
             load_time = datetime.utcnow().isoformat() + 'Z'
             for frame in history:
-                frame['reception_time'] = load_time
+                if keep_time and frame.get('timestamp'):
+                    frame['reception_time'] = frame['timestamp']
+                else:
+                    frame['reception_time'] = load_time
 
             if len(history) > self.max_track_points:
                 history = history[-self.max_track_points:]
@@ -4771,61 +4886,24 @@ class WebUI:
                 metrics['memory_total_mb'] = memory.total / (1024 * 1024)
             except Exception as e:
                 self.logger.error(f"Error getting system metrics: {e}")
-        
+        elif IS_ANDROID:
+            # No psutil on Android: CPU of this process (all cores = 100 %;
+            # apps cannot read /proc/stat), RAM from /proc/meminfo.
+            try:
+                metrics['cpu_percent'] = process_cpu_percent()
+                total, avail = memory_total_bytes(), host_memory_available()
+                if total and avail is not None:
+                    metrics['memory_percent'] = round(100.0 * (total - avail) / total, 1)
+                    metrics['memory_used_mb'] = (total - avail) / (1024 * 1024)
+                    metrics['memory_total_mb'] = total / (1024 * 1024)
+            except Exception as e:
+                self.logger.error(f"Error getting system metrics: {e}")
+
         return metrics
 
     def _get_service_status_info(self, lines: int = 8) -> dict:
         """Read systemd status details for the service status modal."""
-        unit = 'openwxsdr.service'
-        active = subprocess.run(
-            ['systemctl', 'is-active', unit],
-            capture_output=True, text=True, check=False
-        ).stdout.strip()
-        enabled = subprocess.run(
-            ['systemctl', 'is-enabled', unit],
-            capture_output=True, text=True, check=False
-        ).stdout.strip()
-        status_lines = subprocess.run(
-            ['systemctl', 'status', unit, '--no-pager', f'--lines={lines}'],
-            capture_output=True, text=True, check=False
-        ).stdout.strip().splitlines()
-        summary = status_lines[0] if status_lines else ''
-
-        loaded_line = ''
-        active_line = ''
-        main_pid_line = ''
-        tasks_line = ''
-        cpu_line = ''
-        console_lines = []
-
-        for line in status_lines:
-            stripped = line.rstrip()
-            if stripped:
-                console_lines.append(stripped)
-            text = stripped.strip()
-            if text.startswith('Loaded:'):
-                loaded_line = text
-            elif text.startswith('Active:'):
-                active_line = text
-            elif text.startswith('Main PID:'):
-                main_pid_line = text
-            elif text.startswith('Tasks:'):
-                tasks_line = text
-            elif text.startswith('CPU:'):
-                cpu_line = text
-
-        return {
-            'unit': unit,
-            'active': active or 'unknown',
-            'enabled': enabled or 'unknown',
-            'summary': summary,
-            'loaded_line': loaded_line,
-            'active_line': active_line,
-            'main_pid_line': main_pid_line,
-            'tasks_line': tasks_line,
-            'cpu_line': cpu_line,
-            'console_status': '\n'.join(console_lines),
-        }
+        return service_status(lines)
 
     @staticmethod
     def _human_bytes(num_bytes) -> str:
@@ -4851,6 +4929,8 @@ class WebUI:
             except Exception:
                 ram_total = None
         if ram_total is None:
+            ram_total = memory_total_bytes()
+        if ram_total is None and not IS_WINDOWS:
             try:
                 with open('/proc/meminfo') as fh:
                     for line in fh:
@@ -4862,7 +4942,7 @@ class WebUI:
 
         disk_total = disk_free = None
         try:
-            usage = shutil.disk_usage('/')
+            usage = shutil.disk_usage(disk_root())
             disk_total, disk_free = usage.total, usage.free
         except Exception:
             pass
@@ -4876,6 +4956,9 @@ class WebUI:
     def _get_host_info(self) -> dict:
         """Get host hardware and network identity for the service modal."""
         hostname = socket.gethostname()
+        if IS_ANDROID:
+            from ..host_os import android_device_name
+            hostname = android_device_name()
         ip_address = '127.0.0.1'
 
         try:

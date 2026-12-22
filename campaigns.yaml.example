@@ -1,0 +1,15 @@
+# OpenWXSDR2 - documented dropsonde / research campaigns
+# Copy to data/campaigns.yaml. The unidentified sonde detection mode matches
+# every analysed flight against these windows: a flight heard inside a
+# window (and, with lat/lon/radius_km, first heard inside the area) gets the
+# indicator "campaign_match"; serials listed under 'serials' count as
+# confirmed. Times are UTC (ISO 8601). Changes are read on the next analysis.
+campaigns:
+  - name: Example - HALO KITsonde test, German Bight
+    start: 2026-01-01T08:00:00Z
+    end: 2026-01-01T14:00:00Z
+    lat: 54.4
+    lon: 7.6
+    radius_km: 250
+    note: KITsonde container release from ~12 km (EL-18, DFM-17 electronics)
+    serials: []          # confirmed serials, e.g. [21012345]

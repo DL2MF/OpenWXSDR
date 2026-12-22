@@ -41,15 +41,15 @@
 
 import json
 import logging
-import os
 import ssl
 import threading
 import time
 import platform
 from datetime import datetime
-from typing import Optional, Set, Dict
+from typing import Set, Dict
 
 from .. import __version__
+from ..host_os import PLATFORM_NAME
 from ..decoders.models import SondeTelemetry
 
 
@@ -74,6 +74,9 @@ class MQTTOutput:
         self.tls_insecure = bool(mqtt_cfg.get('tls_insecure', self.port == 8883))
         self.tls_ca_certs = mqtt_cfg.get('tls_ca_certs') or None
         self.transport = mqtt_cfg.get('transport', 'tcp')
+        # Opt-in: one band waterfall line per minute to OPENWXSDR/<callsign>/spectrum
+        self.publish_spectrum_enabled = bool(mqtt_cfg.get('publish_spectrum', False))
+        self._spectrum_sent = 0
 
         self._client = None
         self._connected = False
@@ -240,6 +243,11 @@ class MQTTOutput:
     def _get_hardware_info(self) -> str:
         """Detect hardware platform information."""
         try:
+            from ..host_os import IS_ANDROID, IS_WINDOWS, android_hardware, hardware_description
+            if IS_WINDOWS:
+                return hardware_description()
+            if IS_ANDROID:
+                return android_hardware()
             # Try to read Raspberry Pi model from /proc/cpuinfo
             with open('/proc/cpuinfo', 'r') as f:
                 for line in f:
@@ -334,7 +342,8 @@ class MQTTOutput:
                 "active_sondes": len(self._active_sondes),
                 "hardware": self._hardware_info,
                 "active": uptime_seconds,
-                "version": self._version
+                "version": self._version,
+                "platform": PLATFORM_NAME
             }
             
             # Publish to OPENWXSDR/{gateway_id}/status
@@ -416,6 +425,44 @@ class MQTTOutput:
         except Exception as e:
             self.logger.error(f"Failed to publish MQTT telemetry: {e}", exc_info=True)
 
+    def publish_spectrum(self, t: int, row, markers, history) -> bool:
+        """One finished spectrum_history minute line (network waterfall on
+        mqtt.openwx.de). Payload: 'data' = base64, one byte per column
+        (0 = no data, v = 1 + 2 * dB above the local noise floor), columns
+        from 'f0' MHz in 'step_khz'; 'sondes' = [MHz, type, serial] of the
+        sondes decoded in that minute. ~0.8 kB per minute."""
+        if not (self.enabled and self.publish_spectrum_enabled and self._connected and self._client):
+            return False
+        try:
+            import base64
+            from ..sdr.spectrum_history import relative_u8
+            data = relative_u8(row, getattr(history, 'breaks', ()))
+            if not any(data) and not markers:
+                return False
+            payload = {
+                'gateway': self._gateway_id,
+                't': int(t),
+                'f0': round(history.low / 1e6, 6),
+                'step_khz': round(history.step / 1000.0, 3),
+                'n': len(data),
+                'fmt': 'u8_db_x2',
+                'data': base64.b64encode(data).decode('ascii'),
+                'sondes': [[round(f / 1e6, 4), typ, serial] for f, typ, serial in (markers or [])],
+                'version': self._version,
+                'platform': PLATFORM_NAME,
+            }
+            topic = f"OPENWXSDR/{self._gateway_id}/spectrum"
+            result = self._client.publish(topic, json.dumps(payload, separators=(',', ':')), qos=0, retain=False)
+            if result.rc == 0:
+                self._spectrum_sent += 1
+                if self._debug_mqtt:
+                    self.logger.debug(f"Spectrum line {t} published to {topic}")
+                return True
+            self.logger.warning(f"Spectrum publish failed (rc={result.rc})")
+        except Exception as e:
+            self.logger.error(f"Failed to publish spectrum line: {e}")
+        return False
+
     def close(self):
         """Disconnect from the broker and stop the network loop."""
         # Stop gateway status thread
@@ -453,7 +500,8 @@ class MQTTOutput:
                 "active_sondes": 0,
                 "hardware": self._hardware_info,
                 "active": uptime_seconds,
-                "version": self._version
+                "version": self._version,
+                "platform": PLATFORM_NAME
             }
             
             topic = f"OPENWXSDR/{self._gateway_id}/status"

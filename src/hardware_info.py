@@ -38,6 +38,13 @@ import platform
 
 def detect_host_hardware() -> str:
     """Best-effort hardware description for the host machine."""
+    if os.name == 'nt':
+        from .host_os import hardware_description
+        return hardware_description()
+    from .host_os import IS_ANDROID
+    if IS_ANDROID:
+        from .host_os import android_hardware
+        return android_hardware()
     for path in ('/sys/firmware/devicetree/base/model', '/proc/device-tree/model'):
         try:
             if os.path.exists(path):

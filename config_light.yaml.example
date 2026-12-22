@@ -1,0 +1,235 @@
+# OpenWXSDR 2 - LIGHT configuration example (RTL-SDR only)
+#
+# The minimum for an RTL-SDR station: owxrx decodes RS41, RS92,
+# DFM-06/09/17 (incl. PS-15), M10 and M20 in parallel on each dongle.
+# For Airspy or KA9Q use the full config.yaml.example instead.
+#
+#   cp config_light.yaml.example config.yaml
+
+# ============================================================
+# Station
+# ============================================================
+station:
+  callsign: 'N0CALL-12'       # callsign, optional -1..-15 SSID for the gateway
+  lat: 0.000                  # decimal degrees, N positive
+  lon: 0.000                  # decimal degrees, E positive
+  alt: 0                      # metres ASL
+  upload_position: true       # upload your listener position
+  receiver: 'RTL-SDR v3'      # shown in the MQTT gateway status
+  antenna: 'QFH'
+  upload_interval: 15         # gateway status interval in minutes (15-720)
+
+# Anonymous install counter (random ID, version, SDR type; every 24 h).
+telemetry:
+  enabled: true
+  interval_hours: 24
+
+# ============================================================
+# RTL-SDR
+# ============================================================
+# One owxrx per dongle covers center_freq +-1.08 MHz. Use several dongles
+# with different center_freq values to cover more of 400-406 MHz, or one
+# dongle with detection.band_sweep.enabled: true. Give
+# each a unique serial (rtl_eeprom -s NESDR001); one dongle may leave it empty.
+sdr:
+  type: 'rtlsdr'
+  rtlsdr:
+    # Overload protection: seconds between signal checks (0 = off). A sonde
+    # close to the antenna (launch site) clips the dongle; the gain then steps
+    # down and returns to the setting below once the signal has gone.
+    gain_check_interval: 60
+    devices:
+      - serial: "NESDR001"
+        center_freq: 403500000  # Hz (here 402.42-404.58 MHz)
+        gain: 0                 # 0 = auto, or tuner gain in dB (e.g. 40)
+        ppm_error: 0
+      # - serial: "NESDR002"
+      #   center_freq: 405300000
+      #   gain: 0
+      #   ppm_error: 0
+
+  # SNR calibration (2.0.16.026): learned noise floor per SDR and sweep
+  # segment, offsets per SDR. See config.yaml.example for all keys.
+  snr_calibration:
+    enabled: true
+    offset_db: 0.0
+    auto_offset: true
+
+decoding:
+  max_sondes: 6             # parallel channels per dongle
+  scan_threshold_db: 10     # carrier must stand this far above the noise
+  idle_timeout_s: 120       # close a channel this long after its last frame
+  threads: 0                # DSP threads per dongle, 0 = auto
+
+detection:
+  sonde_types: [RS41, RS92, DFM, M10, M20, iMet]
+  frequency_blacklist: []   # MHz, carriers never opened, e.g. [405.900]
+  priority_frequency: null  # MHz, always decoded, e.g. 405.701
+  priority_sonde_type: null # RS41, RS92, DFM, M10, M20, iMet or null
+  fixed_channels_enable: false
+  fixed_channels: []        # e.g. - {frequency: 405.700, type: RS41}
+  # One dongle sweeps 400-406 MHz in 4 segments; a segment with a sonde is
+  # kept hold_s (0 = while heard), an empty one dwell_s.
+  # mode: fixed (as before) | dynamic (4 min center_freq / 1 min sweep) |
+  # ai (learns the busy channels for 24 h, then 10 min on them / 5 min sweep).
+  band_sweep:
+    enabled: false
+    mode: fixed
+    band_min_hz: 400000000
+    band_max_hz: 406000000
+    dwell_s: 2.5
+    probe_s: 8
+    hold_s: 60
+    max_gain: 32.8          # RTL-SDR tuner gain while sweeping: AGC (gain 0) is replaced
+                            # by it, a higher manual gain capped to it; 0 = off.
+                            # A device entry's sweep_gain: <dB>|auto overrides it.
+    # [RTL-SDR / Airspy owxrx] Landing pin (2.0.17.001): a sonde decoded
+    # below max_altitude_m within max_range_km of the station (station.lat/
+    # lon must be set) and descending gets its frequency pinned, and the
+    # sweep stays on its segment so the last frames before the landing are
+    # all received. Released when it has landed (altitude steady for
+    # landed_after_s), was lost (no frame for lost_after_s) or after
+    # max_pin_s (0 = no limit); then the sweep resumes. Needs owxrx 2.0.17.001+.
+    landing_pin:
+      enabled: true
+      max_altitude_m: 3000
+      max_range_km: 30
+      descending_only: true   # false: also ascending sondes (launch site nearby)
+      landed_after_s: 180
+      lost_after_s: 120
+      max_pin_s: 3600
+
+  # 24 h band waterfall on the dashboard (1 line/min, 10 kHz columns);
+  # day files in data/spectrum_history, removed after archive_days.
+  spectrum_history:
+    enabled: true
+    archive_days: 7
+    autosave_png: false     # daily PNG to data/waterfall
+    flatten: auto           # band sweep: dB above noise floor (true/false)
+  unidentified:             # dropsonde / unidentified sonde detection (dashboard)
+    enabled: true
+    notify: true
+    notify_signals: true
+    iq:                     # IQ recording of undecoded carriers / candidates (data/iq)
+      enabled: true
+      pre_s: 60
+      auto_undecoded_s: 10
+      max_disk_mb: 2000
+      discard_plain_carriers: true   # remove automatic recordings of unmodulated carriers
+
+# RS92 needs the daily GPS broadcast ephemeris for a position.
+rs92:
+  ephemeris_download: false
+  ephemeris_url: 'https://igs.bkg.bund.de/root_ftp/IGS/BRDC/{yyyy}/{doy}/BRDC00WRD_R_{yyyy}{doy}0000_01D_MN.rnx.gz'
+  ephemeris_dir: 'data/rs92'
+
+# ============================================================
+# Logging and web UI
+# ============================================================
+# Plausibility filter: drops frames with impossible altitude/position/jumps
+# (see config.yaml.example for all keys).
+plausibility:
+  enabled: true
+  max_alt_m: 50000
+  factor: 2.0
+
+logging:
+  debug_mode: false
+  level: 'INFO'             # DEBUG, INFO, WARNING, ERROR
+  file: './logs/openwxsdr.log'
+
+webui:
+  enabled: true
+  # Signal Intelligence view (2.0.16.017): menu button 'Signal Intelligence'
+  # with the band waterfall, unidentified sondes, unexplained signals and IQ
+  # recordings (/sigint). false: no button, those lists are not shown.
+  sigint_enable: false
+  # SIGINT RX report (2.0.16.019): HTML report in data/reports with the sondes
+  # received (number, types), a frequency table, the latest 24 h band waterfall,
+  # a written summary (identified / unidentified / special candidates) and an
+  # outlook for the next interval. true: automatic report after each interval
+  # (UTC midnight; weekly on Monday 00:00 UTC). 'Generate report now' in the
+  # Signal Intelligence view works either way.
+  sigint_report: false
+  sigint_report_interval: 24     # 24 | 48 | 72 | weekly
+  # Summary over a longer period (2.0.16.024), in data/reports as well:
+  # interval 24/48/72 -> weekly summary on Saturday 00:00 UTC (Saturday-Friday),
+  # interval weekly   -> monthly summary on the 1st of the next month 00:00 UTC.
+  sigint_report_summary: false
+  host: '0.0.0.0'
+  port: 5000
+  debug: false
+  enable_config: true
+  # Sondeview (2.0.17.002): left sliding sidebar with the sonde list, flight
+  # profiles and details. false = closed at start, the 'Sondeview' button in
+  # the header shows / hides it.
+  left_sidebar: true
+  # Right sidebar (statistics, health, SDR devices). false = only the System
+  # Statistics as a 0.8 opaque overlay in the top right corner of the map.
+  right_sidebar: true
+  external_url_provider: 'openwx'   # 'openwx', 'sondehub' or 'custom'
+  map:
+    default_lat: 0.0
+    default_lon: 0.0
+    default_zoom: 8
+    tile_server: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png'
+  sonde_retention_time: 14400       # seconds a sonde stays on the map
+  restore_on_start: true            # reload recent sondes + tracks after a restart
+  events:                           # bell panel, data/events/events.jsonl
+    sonde_timeout_s: 180            # silent this long when low = landed
+    landing_alt_m: 500              # metres above the station
+
+# ============================================================
+# Outputs
+# ============================================================
+output:
+  udp:                      # JSON for OpenWX
+    enabled: true
+    host: '127.0.0.1'
+    port: 55672
+  channel_status:           # active channels, listen with: nc -luk 5675
+    enabled: false
+    host: '127.0.0.1'
+    port: 5675
+    update_interval: 30
+  log:
+    enabled: true
+    path: './data/logs'
+
+openwx:
+  http:
+    enabled: false
+    url: 'http://gate2.opnwx.de/upaprs.php'
+  mqtt:
+    enabled: false
+    server: 'mqtt.example.com'
+    port: 8883
+    username: ''
+    password: ''
+    topic_prefix: 'OPENWXSDR/N0CALL-12'
+    client_id: 'N0CALL-12'
+    tls_enabled: false
+
+sondehub:
+  enabled: false
+  queue_mode: true
+  station_id: 'N0CALL-12'
+  uploader_callsign: 'N0CALL-12'
+  uploader_antenna: '1/4 wave UHF vertical'
+  uploader_radio: ''
+  contact_email: ''
+  uploader_lat: 0.0         # same as station.lat
+  uploader_lon: 0.0
+  uploader_alt: 0
+
+# Pins sondes reported by api.opnwx.de within distance_km.
+import_api:
+  enabled: false
+  url: 'api.opnwx.de'
+  check_interval_s: 300
+  lat: 0.0
+  lon: 0.0
+  distance_km: 200
+  time_range_minutes: 30
+  sonde_type: 'all'
+  max_sondes: 3

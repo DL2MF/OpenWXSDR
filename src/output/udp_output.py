@@ -45,7 +45,7 @@ from typing import Optional
 from datetime import datetime
 
 from .. import __version__
-from ..decoders.models import SondeTelemetry
+from ..decoders.models import SondeTelemetry, iso_ms
 
 
 class UDPOutput:
@@ -129,7 +129,7 @@ class UDPOutput:
         # Position data
         if telemetry.position:
             payload.update({
-                'datetime': telemetry.position.datetime.isoformat() + 'Z',
+                'datetime': iso_ms(telemetry.position.datetime),   # 2.0.18.009: always .mmm
                 'lat': round(telemetry.position.latitude, 5),
                 'lon': round(telemetry.position.longitude, 5),
                 'alt': round(telemetry.position.altitude, 1),

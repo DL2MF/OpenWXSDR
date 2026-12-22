@@ -47,13 +47,15 @@ import json
 import logging
 import queue
 import random
+import re
 import threading
 import time
 from datetime import datetime, timezone
 from email.utils import formatdate
-from typing import Dict, Optional
+from typing import Optional
 
 from .. import __software_name__, __version__
+from ..host_os import PLATFORM_NAME
 from ..decoders.models import SondeTelemetry
 
 
@@ -86,7 +88,7 @@ class SondeHubQueueOutput:
         
         self.upload_url = sh_cfg.get('upload_url', self.DEFAULT_UPLOAD_URL)
         self.listeners_url = sh_cfg.get('listeners_url', self.DEFAULT_LISTENERS_URL)
-        self.upload_rate_s = max(1, int(sh_cfg.get('upload_rate_s', 1)))
+        self.upload_rate_s = max(1, int(sh_cfg.get('upload_rate_s', 15)))
         self.listener_upload_interval_s = max(60, int(sh_cfg.get('listener_upload_interval_s', 900)))
 
         self.queue_max_size = max(100, int(sh_cfg.get('queue_max_size', 2000)))
@@ -94,7 +96,8 @@ class SondeHubQueueOutput:
 
         # Always use internal application identity/version for uploads.
         self.software_name = __software_name__
-        self.software_version = __version__
+        # Windows build: same software_name, platform in the version (2.0.17.006-win)
+        self.software_version = __version__ + ('-win' if PLATFORM_NAME == 'windows' else '')
 
         station_cfg = config.get('station', {})
         self.uploader_callsign = (
@@ -319,6 +322,12 @@ class SondeHubQueueOutput:
         }
         return mapping.get(base, 'Unknown')
 
+    @staticmethod
+    def _is_ps15(telemetry: SondeTelemetry) -> bool:
+        st = (telemetry.subtype or '').strip().upper().replace('-', '')
+        t = (telemetry.sonde_type or '').strip().upper().replace('-', '')
+        return st == 'PS15' or t == 'PS15'
+
     def _effective_type(self, telemetry: SondeTelemetry) -> str:
         sonde_type = (telemetry.sonde_type or '').strip() or 'Unknown'
         subtype = (telemetry.subtype or '').strip()
@@ -420,10 +429,11 @@ class SondeHubQueueOutput:
         elif sonde_type_upper == 'DFM':
             return bool(re.match(r'^[0-9]{8}$', serial))
         
-        # M10/M20: Variable format - allow alphanumeric with hyphens (e.g., 310-2-02647, M123456)
-        # Accept with or without leading M
+        # M10/M20 (2.0.17.001): only the printed form AAB-C-DDDDD (year digit,
+        # month 01-12, digit, 5 digits, e.g. 506-2-14816). Before, any
+        # alphanumeric string passed, so damaged decodes were uploaded.
         elif sonde_type_upper in ('M10', 'M20'):
-            return bool(re.match(r'^[M0-9][0-9A-Z\-]{4,15}$', serial, re.IGNORECASE))
+            return bool(re.match(r'^[0-9](0[1-9]|1[0-2])-[0-9]-[0-9]{5}$', serial))
         
         # iMet: Variable format - typically numeric with hyphens or alphanumeric
         # Accept with or without iMet prefix for backwards compatibility
@@ -463,6 +473,10 @@ class SondeHubQueueOutput:
         """
         if not telemetry.position:
             return None
+        # 2.0.18.007: never upload the receiver clock as the sonde's time
+        # (SondeHub rule); such a frame (no time from the sonde) is skipped.
+        if strict and not getattr(telemetry, 'sonde_time', True):
+            return None
 
         serial = (telemetry.serial or '').strip()
         if strict:
@@ -475,11 +489,15 @@ class SondeHubQueueOutput:
         sonde_type = self._effective_type(telemetry)
 
         if strict:
-            if not self._is_valid_serial(serial, sonde_type):
+            if self._is_ps15(telemetry):
+                if not re.match(r'^[0-9]{5,8}$', serial or ''):
+                    self.logger.warning(f"[SONDEHUB-QUEUE] Invalid PS-15 serial '{serial}', skipping upload")
+                    return None
+            elif not self._is_valid_serial(serial, sonde_type):
                 self.logger.warning(
                     f"[SONDEHUB-QUEUE] Invalid serial format: '{serial}' for {sonde_type}. "
                     f"Skipping upload (likely partial/corrupted decode). "
-                    f"Valid formats: RS41=[A-Z][0-9]{{7-8}}, DFM=[0-9]{{8}}, M10/M20=[0-9A-Z\\-]{{5+}}"
+                    f"Valid formats: RS41=[A-Z][0-9]{{7-8}}, DFM=[0-9]{{8}}, M10/M20=AAB-C-DDDDD"
                 )
                 return None
             if sonde_type.upper().startswith('DFM') and serial in ('UNKNOWN', ''):
@@ -488,12 +506,30 @@ class SondeHubQueueOutput:
         subtype = self._effective_subtype(telemetry, serial)
         sats = self._effective_sats(telemetry)
 
+        # Graw PS-15 dropsonde: decoded as DFM, uploaded the way auto_rx does
+        # (type and subtype 'PS-15', manufacturer Graw).
+        is_ps15 = self._is_ps15(telemetry)
+        if is_ps15:
+            sonde_type = 'PS-15'
+            subtype = 'PS-15'
+
+        # Intermet iMet-4 / iMet-1 (owxrx 2.0.16.012): as auto_rx uploads it,
+        # type 'iMet-4' (or the detected 'iMet-1'), no subtype field, serial =
+        # the 8 hex digits of auto_rx's 'IMET-' id.
+        manufacturer = 'Graw' if is_ps15 else self._manufacturer_for(sonde_type)
+        if sonde_type.upper() == 'IMET':
+            raw = (telemetry.subtype or '').strip()
+            sonde_type = raw if raw.startswith('iMet') else 'iMet-4'
+            subtype = ''
+            if serial.upper().startswith('IMET-'):
+                serial = serial[5:]
+
         payload = {
             'software_name': self.software_name,
             'software_version': self.software_version,
             'uploader_callsign': self.uploader_callsign,
             'time_received': self._utc_iso(datetime.now(timezone.utc)),
-            'manufacturer': self._manufacturer_for(sonde_type),
+            'manufacturer': manufacturer,
             'type': sonde_type,
             'serial': serial,
             'frame': int(telemetry.frame_number or 0),
@@ -508,7 +544,7 @@ class SondeHubQueueOutput:
 
         # Add DFM-specific type code if present (only meaningful for DFM uploads,
         # matching auto_rx which only ever sets this inside its DFM/PS15 branches)
-        if sonde_type.upper() == 'DFM' and getattr(telemetry, 'dfmcode', None):
+        if (sonde_type.upper() == 'DFM' or is_ps15) and getattr(telemetry, 'dfmcode', None):
             payload['dfmcode'] = telemetry.dfmcode
 
         if sats is not None:

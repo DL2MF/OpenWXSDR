@@ -8,10 +8,8 @@ for automatic SDR assignment.
 import requests
 import logging
 import math
-import time
 import threading
 from typing import List, Dict, Optional, Callable
-from datetime import datetime, timedelta
 
 
 class SondeApiClient:

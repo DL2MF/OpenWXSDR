@@ -43,7 +43,40 @@
 
 from dataclasses import dataclass, field
 from typing import Optional
-from datetime import datetime
+import re
+from datetime import datetime, timedelta, timezone
+
+
+_ISO_RE = re.compile(r'^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:[.,](\d+))?\s*(Z|[+-]\d{2}:?\d{2})?$')
+
+
+def parse_iso_utc(text) -> Optional[datetime]:
+    """2.0.18.009: an ISO 8601 time as naive UTC, keeping any fraction of a
+    second (1 to 9 digits). datetime.fromisoformat on Python 3.10 only takes
+    3 or 6 digits, so '...10.99Z' failed there. None when not parseable."""
+    m = _ISO_RE.match(str(text or '').strip())
+    if not m:
+        return None
+    y, mo, d, h, mi, s, frac, tz = m.groups()
+    us = int((frac or '0')[:6].ljust(6, '0'))
+    try:
+        dt = datetime(int(y), int(mo), int(d), int(h), int(mi), int(s), us)
+    except ValueError:
+        return None
+    if tz and tz != 'Z':
+        sign = 1 if tz[0] == '+' else -1
+        hh, mm = int(tz[1:3]), int(tz[-2:])
+        dt -= sign * timedelta(hours=hh, minutes=mm)
+    return dt
+
+
+def iso_ms(dt: datetime) -> str:
+    """2.0.18.009: naive UTC datetime as ISO 8601 with milliseconds and Z
+    (2026-12-04T01:03:10.997Z), the precision SondeHub asks for. isoformat()
+    gave 6 digits, or none at all on a whole second."""
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt.isoformat(timespec='milliseconds') + 'Z'
 
 
 @dataclass
@@ -103,6 +136,13 @@ class SondeTelemetry:
     ref_datetime: Optional[str] = None  # RS41 datetime reference (e.g., "GPS")
     ref_position: Optional[str] = None  # RS41 position reference (e.g., "GPS")
     tx_frequency: Optional[int] = None  # Transmit frequency in Hz (from decoder)
+    # 2.0.18.007: False when position.datetime is the receiver clock, not the
+    # time the sonde sent (SondeHub must never get that).
+    sonde_time: bool = True
+    # 2.0.18.008: frame from another receiver (input.udp_payload_summary);
+    # not uploaded to SondeHub/MQTT/HTTP/UDP unless the input's forward says so.
+    external: bool = False
+    external_source: Optional[str] = None   # 'station@ip' of the sender
     
     # Metadata
     timestamp: datetime = field(default_factory=datetime.utcnow)
@@ -135,7 +175,7 @@ class SondeTelemetry:
                 'lat': self.position.latitude,
                 'lon': self.position.longitude,
                 'alt': self.position.altitude,
-                'datetime': self.position.datetime.isoformat() + 'Z'
+                'datetime': iso_ms(self.position.datetime)
             })
         
         if self.velocity:
@@ -168,3 +208,27 @@ class SondeTelemetry:
             data['tx_frequency'] = self.tx_frequency / 1e6  # Convert Hz to MHz
         
         return data
+
+
+@dataclass
+class DetectedSignal:
+    """A detected radiosonde carrier (Airspy legacy scan, KA9Q)."""
+    frequency: float
+    strength: float  # SNR in dB (peak power above noise floor)
+    bandwidth: float
+    timestamp: float
+    # Absolute peak power at the signal bin (dBFS) and the scan's noise floor;
+    # strength == power_dbfs - noise_floor_dbfs (real RSSI shown apart from SNR).
+    power_dbfs: float = 0.0
+    noise_floor_dbfs: float = 0.0
+
+
+@dataclass
+class ActiveDecoder:
+    """Snapshot of a running decoder, compatible with web_server.py expectations."""
+    decoder: object        # RS1729Decoder  (.running, .sonde_type)
+    signal: object         # DetectedSignal (.frequency)
+    start_time: float
+    last_update: float
+    audio_pipeline: object  # AirspyPipeline
+    device_serial: str

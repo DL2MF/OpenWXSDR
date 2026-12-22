@@ -27,8 +27,8 @@
 #
 #  RS1729Decoder spawns and manages a single rs1729 decoder child process
 #  (rs41mod, dfm09mod, m10mod, m20mod, rs92mod, imet54mod, lms6mod, mrzmod)
-#  fed with raw 48 kHz / 16-bit signed IQ audio piped directly from rtl_fm
-#  or the Airspy channelizer via stdin.
+#  fed with raw 48 kHz / 16-bit signed IQ audio piped via stdin from the
+#  Airspy legacy pipeline (airspy_rx | sox) or the KA9Q RTP stream.
 #
 #  Decoder binary selection:
 #    RS41 → rs41mod    DFM → dfm09mod    M10 → m10mod
@@ -52,6 +52,7 @@ import re
 import os
 from typing import Optional, Callable
 from datetime import datetime
+from .models import parse_iso_utc
 
 
 class RS1729Decoder:
@@ -811,7 +812,7 @@ class RS1729Decoder:
             # topology is preserved by default.
             decoder_stdin = self._maybe_start_iqdec(audio_stream)
 
-            # Start decoder with stdin piped from rtl_fm / iq_dec / Airspy channelizer
+            # Start decoder with stdin piped from the Airspy legacy pipeline / KA9Q
             # bufsize=0 (unbuffered binary) is critical: the decoder reads raw int16 IQ
             # bytes; universal_newlines must be False to keep stdin in binary mode.
             self.process = subprocess.Popen(
@@ -1232,12 +1233,8 @@ class RS1729Decoder:
             decoded_datetime = None
             dt_raw = json_data.get('datetime')
             if dt_raw:
-                try:
-                    dt_str = dt_raw.rstrip('Z')
-                    fmt = '%Y-%m-%dT%H:%M:%S.%f' if '.' in dt_str else '%Y-%m-%dT%H:%M:%S'
-                    decoded_datetime = datetime.strptime(dt_str, fmt)
-                except Exception:
-                    pass
+                # 2.0.18.009: shared parser, fraction kept (also > 6 digits)
+                decoded_datetime = parse_iso_utc(dt_raw)
 
             frame = {
                 'sonde_id': sonde_id,

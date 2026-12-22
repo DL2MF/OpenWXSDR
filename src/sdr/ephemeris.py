@@ -58,6 +58,7 @@ class RS92EphemerisManager:
         self.out_dir = str(rs92.get('ephemeris_dir') or 'data/rs92')
         self.logger = logging.getLogger('RS92Ephemeris')
         self._lock = threading.Lock()
+        self._stop_evt = threading.Event()
 
     def _parts(self):
         now = datetime.now(timezone.utc)
@@ -142,18 +143,22 @@ class RS92EphemerisManager:
         threading.Thread(target=self._refresh_loop, daemon=True,
                          name='RS92EphemerisDownload').start()
 
+    def stop(self):
+        """End the background refresh (gateway stop / Android in-process restart)."""
+        self._stop_evt.set()
+
     def _refresh_loop(self):
         delay = 15
-        while True:
+        while not self._stop_evt.is_set():
             got = self.ensure_current()
             if got:
                 # Today's file is present. Re-check hourly to pick up the next
                 # GPS-day at UTC midnight; reset the failure backoff.
                 delay = 15
-                time.sleep(3600)
+                self._stop_evt.wait(3600)
             else:
                 # Failed (e.g. network not ready at boot) — back off and retry.
-                time.sleep(delay)
+                self._stop_evt.wait(delay)
                 delay = min(delay * 2, 600)   # up to 10 min between attempts
 
 

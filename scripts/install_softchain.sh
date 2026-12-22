@@ -26,6 +26,12 @@ INSTALL_DIR="$(pwd)"
 DECODER_DIR="${INSTALL_DIR}/decoders/rs1729"
 BUILD_DIR="/tmp/openwxsdr_softchain_build"
 AUTORX_REPO="https://github.com/projecthorus/radiosonde_auto_rx.git"
+# PINNED source revision. All gateways build IDENTICAL dft_detect/fsk_demod/mod
+# binaries from this exact tag, so per-install behaviour differences (and the
+# unreproducible CLI-convention drift we self-adapt around) go away. Bump this
+# deliberately after testing a newer auto_rx release; override ad-hoc with
+#   AUTORX_REF=<tag|branch|commit> ./scripts/install_softchain.sh
+AUTORX_REF="${AUTORX_REF:-v1.8.2}"
 WITH_DECODERS=0
 [ "$1" = "--with-decoders" ] && WITH_DECODERS=1
 
@@ -41,9 +47,17 @@ fi
 echo "[1/4] Installing build dependencies..."
 sudo apt-get install -y build-essential cmake git >/dev/null
 
-echo "[2/4] Cloning radiosonde_auto_rx (pinned, known-good tool versions)..."
+echo "[2/4] Cloning radiosonde_auto_rx @ ${AUTORX_REF} (pinned, known-good tool versions)..."
 rm -rf "$BUILD_DIR"
-git clone --depth 1 "$AUTORX_REPO" "$BUILD_DIR"
+# Shallow-clone the pinned tag/branch directly; if AUTORX_REF is a raw commit
+# SHA (not a ref name) that shallow clone can't resolve, fall back to a full
+# clone + checkout so an exact commit still works.
+if ! git clone --depth 1 --branch "$AUTORX_REF" "$AUTORX_REPO" "$BUILD_DIR" 2>/dev/null; then
+    echo "  '$AUTORX_REF' not a tag/branch — full clone + checkout of the commit..."
+    git clone "$AUTORX_REPO" "$BUILD_DIR"
+    git -C "$BUILD_DIR" checkout "$AUTORX_REF"
+fi
+echo "  building from: $(git -C "$BUILD_DIR" describe --tags --always 2>/dev/null || echo "$AUTORX_REF")"
 
 echo "[3/4] Building demodulators/decoders (this takes a few minutes on a Pi)..."
 cd "$BUILD_DIR/auto_rx"

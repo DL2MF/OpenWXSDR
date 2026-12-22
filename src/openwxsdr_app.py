@@ -27,15 +27,15 @@
 #
 #  The OpenWXSDR class initializes, wires together, and manages the lifecycle
 #  of all subsystems based on the active SDR backend type configured in
-#  config.yaml. Supported backends: rtlsdr, airspy, ka9q, flux242.
+#  config.yaml. Supported backends: rtlsdr, airspy, ka9q.
 #
 #  Component lifecycle:
-#    initialize() ? start() ? _main_loop() / _flux242_main_loop() ? stop()
+#    initialize() -> start() -> _main_loop() -> stop()
 #
 #  Subsystems managed:
-#    SDR backends    : RTLSDRDeviceManager, AirspyReceiver, KA9QReceiver,
-#                      Flux242Receiver
-#    Decoder backend : DecoderManager (rs1729)
+#    SDR backends    : OwxEngineManager (RTL-SDR and Airspy, owxrx), AirspyReceiver
+#                      (Airspy decode_mode legacy), KA9QReceiver
+#    Decoder backend : owxrx; rs1729 for KA9Q and Airspy legacy
 #    Output plugins  : UDPOutput, MQTTOutput, HttpOutput,
 #                      SondeHubOutput / SondeHubQueueOutput
 #    Web interface   : WebUI (Flask + Leaflet map)
@@ -51,6 +51,10 @@ import threading
 import time
 from datetime import datetime, timezone
 from typing import Optional, TYPE_CHECKING
+
+# A full disk must not turn every log line into a multi-line traceback
+# ('--- Logging error ---'); the record is still printed to the console.
+logging.raiseExceptions = False
 
 
 class FrequencyRepository:
@@ -129,18 +133,16 @@ class FrequencyRepository:
             f"Freq repo: confirmed {telemetry.sonde_type} {serial} @ "
             f"{telemetry.frequency/1e6:.3f} MHz")
 
-from .sdr.rtlsdr_analyzer import SpectrumAnalyzer
 from .sdr.ka9q_receiver import KA9QReceiver
-from .sdr.flux242_receiver import Flux242Receiver, Flux242Config
-from .sdr.device_manager import RTLSDRDeviceManager
-from .decoders.decoder_manager import DecoderManager
-from .decoders.models import SondeTelemetry
+from .sdr.owx_engine import OwxEngineManager
+from .decoders.models import SondeTelemetry, SondePosition, SondeVelocity, SondeEnvironment, parse_iso_utc
 from .output.udp_output import UDPOutput
 from .output.mqtt_output import MQTTOutput
 from .output.http_output import HttpOutput
 from .output.sondehub_output import SondeHubOutput
 from .output.sondehub_queue import SondeHubQueueOutput
-from .output.channelizer_status import ChannelizerStatusOutput
+from .output.channel_status import ChannelStatusOutput
+from .input.udp_payload_summary import UdpPayloadSummaryInput
 from .telemetry.telemetry import InstallPing
 from .webui.web_server import WebUI
 
@@ -157,17 +159,17 @@ class OpenWXSDR:
         self.running = False
         
         # Components
-        self.spectrum_analyzer: Optional[SpectrumAnalyzer] = None
         self.ka9q_receiver: Optional[KA9QReceiver] = None
-        self.flux242_receiver: Optional[Flux242Receiver] = None
-        self.decoder_manager: Optional[DecoderManager] = None
-        self.device_manager: Optional[RTLSDRDeviceManager] = None
+        self.device_manager: Optional[OwxEngineManager] = None
         self.airspy_receiver: Optional['AirspyReceiver'] = None
         self.udp_output: Optional[UDPOutput] = None
         self.mqtt_output: Optional[MQTTOutput] = None
         self.http_output: Optional[HttpOutput] = None
         self.sondehub_output: Optional[object] = None
-        self.channelizer_status_output: Optional[ChannelizerStatusOutput] = None
+        self.channel_status_output: Optional[ChannelStatusOutput] = None
+        # 2.0.18.008: auto_rx PAYLOAD_SUMMARY telemetry from other receivers
+        self.udp_input: Optional[UdpPayloadSummaryInput] = None
+        self._local_last_seen = {}      # serial -> monotonic of the last frame we decoded ourselves
         self.webui: Optional[WebUI] = None
         self.install_ping: Optional[InstallPing] = None
 
@@ -175,19 +177,27 @@ class OpenWXSDR:
         # (logs/sdrfreq_<ts>.log). Populated by the scanner (detected) and the
         # telemetry handlers (confirmed); read back by the web UI modal.
         self.frequency_repository = FrequencyRepository()
+        # Per-sonde plausibility filter (config 'plausibility:'), shared with the web UI.
+        from .analysis.plausibility import get_filter
+        self.plausibility = get_filter(config)
+        self._stop_event = threading.Event()
 
-        # Setup signal handlers
-        signal.signal(signal.SIGINT, self._signal_handler)
-        signal.signal(signal.SIGTERM, self._signal_handler)
+        # Setup signal handlers (only possible on the main thread; on Android
+        # the gateway runs in a thread of the app and is stopped by the app)
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGINT, self._signal_handler)
+            signal.signal(signal.SIGTERM, self._signal_handler)
+            if hasattr(signal, 'SIGBREAK'):   # Windows: Ctrl+Break / console close
+                signal.signal(signal.SIGBREAK, self._signal_handler)
     
     def initialize(self) -> bool:
         """Initialize all components"""
         self.logger.info("Initializing OpenWXSDR...")
         
         try:
-            # Initialize channelizer status output early (needed by device_manager)
-            self.logger.info("Initializing channelizer status output...")
-            self.channelizer_status_output = ChannelizerStatusOutput(self.config)
+            # UDP list of active channels (output.channel_status), used by owx_engine
+            self.logger.info("Initializing channel status output...")
+            self.channel_status_output = ChannelStatusOutput(self.config)
 
             # RS92 GPS broadcast-ephemeris downloader (opt-in via
             # rs92.ephemeris_download). Fetches the current GPS-day RINEX file
@@ -213,15 +223,23 @@ class OpenWXSDR:
             sdr_type = self.config['sdr']['type']
             
             if sdr_type == 'rtlsdr':
-                self.logger.info("Initializing RTL-SDR device manager...")
-                self.device_manager = RTLSDRDeviceManager(
-                    self.config, self._handle_telemetry, self.channelizer_status_output,
+                # owxrx: every sonde in each dongle's 2.4 MHz window, decoded in parallel
+                self.logger.info("Initializing RTL-SDR receiver (owxrx)...")
+                self.device_manager = OwxEngineManager(
+                    self.config, self._handle_telemetry, self.channel_status_output,
                     frequency_repository=self.frequency_repository
                 )
                 if not self.device_manager.initialize():
-                    self.logger.error("Failed to initialize RTL-SDR device manager")
-                    return False
+                    self.logger.error("Failed to initialize RTL-SDR receiver (owxrx)")
+                    if not self._ui_without_sdr():
+                        return False
+                    self.device_manager = None
             
+            elif sdr_type == 'ka9q' and os.name == 'nt':
+                self.logger.error("sdr.type 'ka9q' is not supported on Windows: use 'rtlsdr' or 'airspy'")
+                if not self._ui_without_sdr():
+                    return False
+
             elif sdr_type == 'ka9q':
                 self.logger.info("Initializing KA9Q receiver...")
                 self.ka9q_receiver = KA9QReceiver(self.config, self._handle_ka9q_telemetry)
@@ -229,27 +247,19 @@ class OpenWXSDR:
                     self.logger.error("Failed to initialize KA9Q receiver")
                     return False
             
-            elif sdr_type == 'flux242':
-                self.logger.info("Initializing Flux242 receiver (receivemultisonde.sh)...")
-                # For flux242, we don't need decoder_manager or spectrum_analyzer
-                # The flux242 script handles everything internally
-                flux_cfg = self.config['sdr']['flux242']
-                flux242_config = Flux242Config(
-                    center_freq=flux_cfg.get('center_freq', 403405000),
-                    sample_rate=flux_cfg.get('sample_rate', 2400000),
-                    gain=flux_cfg.get('gain', 40),
-                    ppm_error=flux_cfg.get('ppm_error', 0),
-                    threshold=flux_cfg.get('threshold', 4),
-                    udp_port=flux_cfg.get('udp_port', 5678),
-                    power_port=flux_cfg.get('power_port', 5676),
-                    debug_port=flux_cfg.get('debug_port', 5675),
-                    script_path=flux_cfg.get('script_path', './radiosonde/scripts/receivemultisonde.sh')
+            elif sdr_type == 'airspy' and self._airspy_mode() == 'owxrx':
+                # owxrx: every sonde in the Airspy's 6/10 MHz window, decoded in parallel
+                self.logger.info("Initializing Airspy receiver (owxrx)...")
+                self.device_manager = OwxEngineManager(
+                    self.config, self._handle_telemetry, self.channel_status_output,
+                    frequency_repository=self.frequency_repository
                 )
-                self.flux242_receiver = Flux242Receiver(flux242_config, self._handle_flux242_telemetry)
-                
-                # Skip decoder manager for flux242 mode
-                self.decoder_manager = None
-            
+                if not self.device_manager.initialize():
+                    self.logger.error("Failed to initialize Airspy receiver (owxrx)")
+                    if not self._ui_without_sdr():
+                        return False
+                    self.device_manager = None
+
             elif sdr_type == 'airspy':
                 self.logger.info("Initializing Airspy receiver...")
                 try:
@@ -264,19 +274,14 @@ class OpenWXSDR:
                     self.logger.error("Failed to initialize Airspy receiver")
                     return False
 
+            elif sdr_type == 'flux242':
+                self.logger.error("sdr.type 'flux242' was removed in 2.0.16: use 'rtlsdr' (owxrx decodes "
+                                  "every sonde in the window in parallel)")
+                return False
+
             else:
                 self.logger.error(f"Unknown SDR type: {sdr_type}")
                 return False
-            
-            # Initialize decoder manager (only for ka9q mode; rtlsdr uses DeviceManager)
-            if sdr_type == 'ka9q':
-                self.logger.info("Initializing decoder manager...")
-                self.decoder_manager = DecoderManager(
-                    self.config,
-                    self._handle_telemetry,
-                    spectrum_analyzer=None,
-                    ka9q_receiver=self.ka9q_receiver  # Pass KA9Q receiver for status queries
-                )
             
             # Initialize output
             self.logger.info("Initializing UDP output...")
@@ -285,6 +290,17 @@ class OpenWXSDR:
             # Initialize MQTT output (optional, enabled via openwx.mqtt.enabled)
             self.logger.info("Initializing MQTT output...")
             self.mqtt_output = MQTTOutput(self.config)
+            # Network waterfall: finished spectrum_history minutes to the broker (opt-in)
+            hist = getattr(self.device_manager, 'spectrum_history', None) if self.device_manager else None
+            if self.mqtt_output.publish_spectrum_enabled:
+                if hist is not None and hist.enabled:
+                    mo = self.mqtt_output
+                    hist.on_line = lambda t, row, markers, _h=hist: mo.publish_spectrum(t, row, markers, _h)
+                    self.logger.info("MQTT: publishing 1 spectrum line/min to "
+                                     f"OPENWXSDR/{mo._gateway_id}/spectrum")
+                else:
+                    self.logger.warning("openwx.mqtt.publish_spectrum needs the owxrx receiver "
+                                        "and detection.spectrum_history.enabled")
 
             # Initialize HTTP output (optional, enabled via openwx.http.enabled)
             self.logger.info("Initializing HTTP output...")
@@ -305,6 +321,10 @@ class OpenWXSDR:
             self.logger.info("Initializing anonymous install counter...")
             self.install_ping = InstallPing(self.config)
 
+            # UDP input: PAYLOAD_SUMMARY packets from other receivers (opt-in)
+            self.udp_input = UdpPayloadSummaryInput(self.config, self._handle_telemetry,
+                                                    is_local=self._received_locally)
+
             # Initialize web UI
             self.logger.info("Initializing web UI...")
             self.webui = WebUI(self.config)
@@ -312,13 +332,11 @@ class OpenWXSDR:
             # Set component references for health monitoring
             if self.webui:
                 self.webui.set_components(
-                    spectrum_analyzer=None,
                     decoder_manager=(
                         self.airspy_receiver or
                         self.device_manager or
-                        self.decoder_manager
+                        self.ka9q_receiver
                     ),
-                    flux242_receiver=self.flux242_receiver,
                     ka9q_receiver=self.ka9q_receiver,
                     mqtt_output=self.mqtt_output,
                     sondehub_output=self.sondehub_output
@@ -331,223 +349,124 @@ class OpenWXSDR:
             self.logger.error(f"Initialization failed: {e}", exc_info=True)
             return False
     
+    def _ui_without_sdr(self) -> bool:
+        """Windows desktop app: keep the web UI (config editor, logs) running
+        when owxrx/the SDR cannot start, so the station can be set up from the
+        AppUI; 'Restart receiver' tries again. On the Pi the service still
+        exits and systemd restarts it."""
+        from .host_os import IS_WINDOWS
+        if IS_WINDOWS:
+            self.logger.error("No receiver running - the web UI stays available. Check the SDR / "
+                              "WinUSB driver (Zadig) and sdr settings, then restart the receiver.")
+            return True
+        return False
+
     def start(self):
-        """Start all components"""
+        """Start all components, then idle in the main loop until stop()."""
         self.logger.info("Starting OpenWXSDR...")
         self.running = True
-        
+
         try:
-            # Start web UI
             if self.webui:
                 self.webui.start()
 
-            # Start anonymous install ping (no-op if telemetry.enabled: false)
+            # Anonymous install ping (no-op if telemetry.enabled: false)
             if self.install_ping:
                 self.install_ping.start()
-            
-            # Start decoder manager (only for rtlsdr/ka9q modes)
-            if self.decoder_manager:
-                self.decoder_manager.start()
-            
-            # Start appropriate SDR
-            sdr_type = self.config['sdr']['type']
-            
-            if sdr_type == 'rtlsdr':
-                # DeviceWorkers handle everything; just start them
-                if self.device_manager:
-                    self.device_manager.start()
-            
-            elif sdr_type == 'ka9q':
-                if self.ka9q_receiver:
-                    self.ka9q_receiver.start_receiving()
-            
-            elif sdr_type == 'flux242':
-                # Start flux242 receiver
-                if self.flux242_receiver:
-                    if not self.flux242_receiver.start():
-                        self.logger.error("Failed to start flux242 receiver!")
-                        self.stop()
-                        return
 
-            elif sdr_type == 'airspy':
-                if self.airspy_receiver:
-                    self.airspy_receiver.start()
+            sdr_type = self.config['sdr']['type']
+            if self.device_manager:             # owxrx: RTL-SDR, Airspy decode_mode owxrx
+                self.device_manager.start()
+            elif self.ka9q_receiver:
+                self.ka9q_receiver.start_receiving()
+            elif self.airspy_receiver:          # Airspy decode_mode legacy
+                self.airspy_receiver.start()
+
+            if self.udp_input and self.udp_input.enabled:
+                self.udp_input.start()
 
             self.logger.info("OpenWXSDR started successfully!")
             self.logger.info(f"Web UI available at http://localhost:{self.config['webui']['port']}")
-            
-            # Main loop (different for flux242 vs others)
-            if sdr_type == 'flux242':
-                self._flux242_main_loop()
-            else:
-                self._main_loop()  # airspy, rtlsdr, ka9q all use the same idle main loop
-            
+            try:
+                from . import __version__
+                from .event_log import get_event_log
+                get_event_log(self.config).service_started(__version__, sdr_type)
+            except Exception as e:
+                self.logger.debug(f'Event log: {e}')
+            try:
+                # Unidentified sonde detection mode: analyse each flight when it goes silent.
+                from .analysis.service import get_analysis
+                from .event_log import get_event_log
+                analysis = get_analysis(self.config)
+                get_event_log(self.config).on_sonde_silent = analysis.track_ended
+            except Exception as e:
+                self.logger.warning(f'Analysis: {e}')
+
+            self._main_loop()
+
         except Exception as e:
             self.logger.error(f"Error during operation: {e}", exc_info=True)
             self.stop()
-    
+
     def _main_loop(self):
-        """Main application loop for rtlsdr/ka9q modes"""
+        """The receivers run in their own threads; this only keeps the process alive."""
         while self.running:
-            try:
-                # RTL-SDR mode: DeviceWorkers manage scan/decode internally
-                # KA9Q mode: decoder_manager handles signals from ka9q_receiver
-                if self.spectrum_analyzer and self.decoder_manager:
-                    signals = self.spectrum_analyzer.get_detected_signals()
-                    if signals:
-                        self.decoder_manager.update_signals(signals)
+            self._stop_event.wait(1.0)
 
-                time.sleep(1)
-
-            except Exception as e:
-                self.logger.error(f"Error in main loop: {e}", exc_info=True)
-                time.sleep(5)
-    
-    def _flux242_main_loop(self):
-        """Main application loop for flux242 mode"""
-        # flux242 runs autonomously, we just need to keep process alive
-        # and monitor health
-        while self.running:
-            try:
-                if self.flux242_receiver:
-                    status = self.flux242_receiver.get_status()
-                    if not status['running'] or not status['process_alive']:
-                        self.logger.error("Flux242 receiver died, stopping...")
-                        self.running = False
-                        break
-                
-                time.sleep(5)
-                
-            except Exception as e:
-                self.logger.error(f"Error in flux242 main loop: {e}", exc_info=True)
-                time.sleep(5)
-    
     def stop(self):
         """Stop all components"""
         self.logger.info("Stopping OpenWXSDR...")
+        was_running = self.running
         self.running = False
-        
+        self._stop_event.set()
+        if was_running:
+            try:
+                from .event_log import get_event_log
+                get_event_log(self.config).service_stopped()
+            except Exception:
+                pass
+
         # Stop components in reverse order
         if self.install_ping:
             self.install_ping.stop()
 
+        if getattr(self, 'rs92_ephemeris', None) is not None:
+            self.rs92_ephemeris.stop()
+
+        if self.udp_input:
+            self.udp_input.close()
+
         if self.device_manager:
             self.device_manager.stop()
 
-        if self.decoder_manager:
-            self.decoder_manager.stop()
-        
-        if self.spectrum_analyzer:
-            self.spectrum_analyzer.stop_scanning()
-            self.spectrum_analyzer.close()
-        
         if self.ka9q_receiver:
             self.ka9q_receiver.stop_receiving()
             self.ka9q_receiver.close()
-        
-        if self.flux242_receiver:
-            self.flux242_receiver.stop()
 
         if self.airspy_receiver:
             self.airspy_receiver.stop()
-        
-        if self.udp_output:
-            self.udp_output.close()
 
-        if self.mqtt_output:
-            self.mqtt_output.close()
+        for out in (self.udp_output, self.mqtt_output, self.http_output, self.sondehub_output,
+                    self.channel_status_output):
+            if out:
+                out.close()
 
-        if self.http_output:
-            self.http_output.close()
+        # Last: the web UI (Android restarts the gateway in-process and needs
+        # the port free; on Linux/Windows the process exits right after).
+        if self.webui:
+            self.webui.stop()
 
-        if self.sondehub_output:
-            self.sondehub_output.close()
-        
         self.logger.info("OpenWXSDR stopped")
-    
-    def _check_priority_frequency(self):
-        """
-        Check priority frequency before starting scanner
-        Waits for configured timeout to see if signal can be decoded
-        """
-        priority_freq_mhz = self.config.get('detection', {}).get('priority_frequency')
-        timeout = self.config.get('detection', {}).get('priority_check_timeout', 30)
-        
-        # Skip if no priority frequency configured
-        if not priority_freq_mhz or priority_freq_mhz <= 0:
-            return
-        
-        priority_freq = priority_freq_mhz * 1e6  # Convert MHz to Hz
-        
-        # Get optional sonde type hint
-        sonde_type_hint = self.config.get('detection', {}).get('priority_sonde_type')
-        
-        # Determine bandwidth based on sonde type
-        # Different sonde types have characteristic bandwidths:
-        bandwidth_map = {
-            'RS41': 4500,   # 4-5 kHz
-            'RS92': 2800,   # 2.6-3 kHz  
-            'DFM': 7500,    # 6-9 kHz (DFM needs wider BW!)
-            'M10': 9000,    # 9-15 kHz
-            'M20': 20000,   # 18-22 kHz
-            'iMet': 12000   # 10-15 kHz
-        }
-        
-        if sonde_type_hint and sonde_type_hint.upper() in bandwidth_map:
-            bandwidth = bandwidth_map[sonde_type_hint.upper()]
-            self.logger.info(f"Checking priority frequency: {priority_freq_mhz:.3f} MHz as {sonde_type_hint} for {timeout}s")
-        else:
-            # Default to middle-range bandwidth that won't bias detection
-            bandwidth = 7000  # Neutral value between RS41 and DFM
-            self.logger.info(f"Checking priority frequency: {priority_freq_mhz:.3f} MHz (auto-detect) for {timeout}s before starting scanner")
-        
-        try:
-            # Create a signal for the priority frequency
-            from .sdr.rtlsdr_analyzer import DetectedSignal
-            priority_signal = DetectedSignal(
-                frequency=priority_freq,
-                strength=25.0,  # Assume good signal
-                bandwidth=bandwidth,
-                timestamp=time.time()
-            )
-            
-            # Try to start decoder for priority frequency
-            if self.decoder_manager:
-                # Inject the priority signal
-                self.decoder_manager.update_signals([priority_signal])
-                
-                # Wait for timeout to see if frames are decoded
-                start_time = time.time()
-                frames_received = False
-                no_progress_timeout = 10  # Abort if no frames after 10s (faster than full timeout)
-                
-                while time.time() - start_time < timeout:
-                    # Check if we're receiving frames
-                    if self.webui and len(self.webui.sondes) > 0:
-                        frames_received = True
-                        self.logger.info(f"Priority frequency is decoding successfully - keeping decoder active")
-                        break
-                    
-                    # Early abort if no frames after 10 seconds - likely PLL/hardware issue
-                    if time.time() - start_time >= no_progress_timeout and not frames_received:
-                        self.logger.warning(
-                            f"Priority frequency check: No frames decoded after {no_progress_timeout}s. "
-                            f"Likely RTL-SDR PLL failure or weak signal. Aborting to free device for scanning."
-                        )
-                        # Force cleanup of stuck decoder
-                        if hasattr(self.device_manager, 'stop_all_decoders'):
-                            self.device_manager.stop_all_decoders()
-                        break
-                    
-                    time.sleep(1)
-                
-                if not frames_received:
-                    self.logger.info(f"No frames decoded on priority frequency after {int(time.time() - start_time)}s - will start scanner")
-                    # The decoder manager will handle cleanup of idle decoders
-            
-        except Exception as e:
-            self.logger.error(f"Error checking priority frequency: {e}", exc_info=True)
-    
+
+    def _airspy_mode(self) -> str:
+        """sdr.airspy.decode_mode: 'owxrx' or 'legacy' ('channelizer' was removed
+        in 2.0.16 and now runs on owxrx)."""
+        mode = str((self.config['sdr'].get('airspy', {}) or {}).get('decode_mode', 'legacy')).strip().lower()
+        if mode == 'channelizer':
+            self.logger.warning("sdr.airspy.decode_mode 'channelizer' was removed in 2.0.16: using 'owxrx'")
+            return 'owxrx'
+        return mode
+
     @staticmethod
     def _format_telemetry_log(telemetry) -> str:
         """One-line telemetry summary. Optional fields (T/P/H, SNR, RSSI) print
@@ -582,153 +501,79 @@ class OpenWXSDR:
         )
 
     def _handle_telemetry(self, telemetry: SondeTelemetry):
-        """Handle decoded telemetry from decoders (rtlsdr/ka9q modes)"""
+        """Decoded telemetry from any receiver: log, frequency repository, web UI, outputs."""
         try:
             self.logger.debug(f"[TELEMETRY] Received: serial={telemetry.serial}, type={telemetry.sonde_type}")
             self.logger.info(self._format_telemetry_log(telemetry))
 
-            # Frequency repository: mark this frequency confirmed (once per serial)
-            self.frequency_repository.record_confirmed(telemetry)
+            # Plausibility: a frame that passed the CRC can still carry nonsense
+            # (DFM17 at 34 906 992 m, 300 km position jumps). Such frames go
+            # nowhere: no log, map, statistics, MQTT/UDP/HTTP or SondeHub.
+            why = self.plausibility.check_telemetry(telemetry)
+            if why:
+                # A new M10/M20 serial waiting for its second frame is normal.
+                log = self.logger.debug if 'not confirmed yet' in why else self.logger.warning
+                log(f"Implausible frame dropped: {telemetry.sonde_type} {telemetry.serial} "
+                    f"#{telemetry.frame_number}: {why}")
+                return
+
+            external = bool(getattr(telemetry, 'external', False))
+            if external:
+                # Another receiver's frame (input.udp_payload_summary): map, logfile
+                # and statistics; outputs only where its 'forward' allows (the
+                # sender uploads it already). Not a frequency our SDRs confirmed.
+                fwd = self.udp_input.forward if self.udp_input else {}
+            else:
+                fwd = None
+                self._local_last_seen[telemetry.serial] = time.monotonic()
+                # Frequency repository: mark this frequency confirmed (once per serial)
+                self.frequency_repository.record_confirmed(telemetry)
+
+            def _out(name):
+                return fwd is None or bool(fwd.get(name))
 
             # Send to web UI
             if self.webui:
                 self.webui.add_telemetry(telemetry)
             
             # Send to OpenWX via UDP
-            if self.udp_output:
+            if self.udp_output and _out('udp'):
                 self.udp_output.send_telemetry(telemetry)
 
             # Publish via MQTT
-            if self.mqtt_output:
+            if self.mqtt_output and _out('mqtt'):
                 self.mqtt_output.send_telemetry(telemetry)
 
             # Upload via HTTP
-            if self.http_output:
+            if self.http_output and _out('http'):
                 self.http_output.send_telemetry(telemetry)
 
             # Upload to SondeHub
-            if self.sondehub_output:
+            if not _out('sondehub'):
+                self.logger.debug(f"[TELEMETRY] {telemetry.serial} from {telemetry.external_source}: "
+                                  "external frame, not uploaded to SondeHub")
+            elif self.sondehub_output:
                 self.logger.debug(f"[TELEMETRY] Routing to SondeHub output for {telemetry.serial}")
                 self.sondehub_output.send_telemetry(telemetry)
             else:
-                self.logger.debug(f"[TELEMETRY] SondeHub output not initialized")
+                self.logger.debug("[TELEMETRY] SondeHub output not initialized")
             
         except Exception as e:
             self.logger.error(f"Error handling telemetry: {e}", exc_info=True)
     
-    def _handle_flux242_telemetry(self, telemetry_dict: dict):
-        """Handle decoded telemetry from flux242 receiver (dict format)"""
-        try:
-            from .decoders.models import SondePosition, SondeVelocity, SondeEnvironment
-            from datetime import datetime
-            
-            # Convert dict to SondeTelemetry object for compatibility
-            position = None
-            velocity = None
-            environment = None
-            
-            # Parse datetime from ISO format (e.g., "2026-05-04T12:17:31.992Z")
-            dt = None
-            if telemetry_dict.get('datetime'):
-                try:
-                    dt = datetime.fromisoformat(telemetry_dict['datetime'].replace('Z', '+00:00'))
-                except:
-                    dt = datetime.utcnow()
-            else:
-                dt = datetime.utcnow()
-            
-            if telemetry_dict.get('lat') and telemetry_dict.get('lon'):
-                position = SondePosition(
-                    latitude=telemetry_dict['lat'],
-                    longitude=telemetry_dict['lon'],
-                    altitude=telemetry_dict.get('alt', 0),
-                    datetime=dt
-                )
-            
-            if telemetry_dict.get('vel_h') is not None:
-                velocity = SondeVelocity(
-                    horizontal_speed=telemetry_dict['vel_h'],
-                    vertical_speed=telemetry_dict.get('vel_v', 0),
-                    heading=telemetry_dict.get('heading', 0)
-                )
-            
-            # Environmental data
-            if telemetry_dict.get('temp') or telemetry_dict.get('humidity') or telemetry_dict.get('pressure'):
-                environment = SondeEnvironment(
-                    temperature=telemetry_dict.get('temp'),
-                    humidity=telemetry_dict.get('humidity'),
-                    pressure=telemetry_dict.get('pressure')
-                )
-            
-            # Get frequency (flux242_receiver already converted to MHz)
-            frequency_mhz = telemetry_dict.get('frequency', 0.0)
-            rssi_value = telemetry_dict.get('rssi')
-            if rssi_value is None:
-                rssi_value = telemetry_dict.get('power_db', telemetry_dict.get('signal_db'))
-            snr_value = telemetry_dict.get('snr')
-            if snr_value is None:
-                snr_value = telemetry_dict.get('signal_strength')
-            
-            telemetry = SondeTelemetry(
-                serial=telemetry_dict.get('serial', 'UNKNOWN'),
-                sonde_type=telemetry_dict.get('type', 'Unknown'),
-                frame_number=telemetry_dict.get('frame', 0),
-                position=position,
-                velocity=velocity,
-                environment=environment,
-                satellites=telemetry_dict.get('sats'),
-                frequency=frequency_mhz * 1e6,  # Convert MHz back to Hz for SondeTelemetry
-                rssi=rssi_value,
-                snr=snr_value,
-            )
-            
-            # Log telemetry
-            if telemetry.position:
-                self.logger.info(
-                    f"Flux242: {telemetry.sonde_type} {telemetry.serial} "
-                    f"F{telemetry.frame_number} "
-                    f"{telemetry.position.latitude:.5f},{telemetry.position.longitude:.5f} "
-                    f"Alt:{telemetry.position.altitude:.0f}m "
-                    f"Freq:{frequency_mhz:.3f}MHz"
-                )
-            else:
-                self.logger.debug(f"Flux242: {telemetry.sonde_type} {telemetry.serial} F{telemetry.frame_number}")
-            
-            # Send to web UI
-            if self.webui:
-                self.webui.add_telemetry(telemetry)
-            
-            # Send to OpenWX via UDP
-            if self.udp_output:
-                self.udp_output.send_telemetry(telemetry)
-
-            # Publish via MQTT
-            if self.mqtt_output:
-                self.mqtt_output.send_telemetry(telemetry)
-
-            # Upload via HTTP
-            if self.http_output:
-                self.http_output.send_telemetry(telemetry)
-
-            # Upload to SondeHub
-            if self.sondehub_output:
-                self.logger.debug(f"[TELEMETRY-Flux242] Routing to SondeHub output for {telemetry.serial}")
-                self.sondehub_output.send_telemetry(telemetry)
-            else:
-                self.logger.debug(f"[TELEMETRY-Flux242] SondeHub output not initialized")
-            
-        except Exception as e:
-            self.logger.error(f"Error handling flux242 telemetry: {e}", exc_info=True)
+    def _received_locally(self, serial: str) -> bool:
+        """True while our own receiver decoded this serial within
+        input.udp_payload_summary.skip_if_local_s (external frames then skipped)."""
+        t = self._local_last_seen.get(serial)
+        window = self.udp_input.skip_if_local_s if self.udp_input else 0
+        return t is not None and time.monotonic() - t < window
 
     def _handle_ka9q_telemetry(self, telemetry_dict: dict):
         """Handle decoded telemetry from the KA9Q receiver's fsk_demod→decoder
         pipeline. The rs1729 decoder JSON uses 'id' for the serial and carries
         no frequency (that comes from the RTP stream/SSRC and is injected by
-        ka9q_receiver before this callback). Mirrors _handle_flux242_telemetry."""
+        ka9q_receiver before this callback). Converted, then handled like owxrx frames."""
         try:
-            from .decoders.models import SondePosition, SondeVelocity, SondeEnvironment
-            from datetime import datetime
-
             serial = str(telemetry_dict.get('id') or telemetry_dict.get('serial') or 'UNKNOWN').strip()
             # Strip family prefixes the way the RTL path does
             for prefix in ('RS41-', 'M10-', 'M20-', 'DFM-', 'iMet-', 'IMET-', 'LMS6-', 'MRZ-'):
@@ -738,13 +583,12 @@ class OpenWXSDR:
             if not serial or serial == 'UNKNOWN':
                 return  # No usable serial → not a real telemetry frame
 
-            dt = None
-            if telemetry_dict.get('datetime'):
-                try:
-                    dt = datetime.fromisoformat(str(telemetry_dict['datetime']).replace('Z', '+00:00'))
-                except Exception:
-                    dt = datetime.utcnow()
-            else:
+            # 2.0.18.009: the decoder's datetime with its fraction of a second
+            # (any digit count, naive UTC); without one the receiver clock is
+            # only for display and sonde_time=False keeps it off SondeHub.
+            dt = parse_iso_utc(telemetry_dict.get('datetime'))
+            sonde_time = dt is not None
+            if dt is None:
                 dt = datetime.utcnow()
 
             position = None
@@ -793,23 +637,12 @@ class OpenWXSDR:
                 frequency=frequency_hz,
                 rssi=telemetry_dict.get('rssi'),
                 snr=telemetry_dict.get('snr'),
+                ref_datetime=telemetry_dict.get('ref_datetime'),
+                ref_position=telemetry_dict.get('ref_position'),
+                sonde_time=sonde_time,
             )
 
-            if telemetry.position:
-                self.logger.info(self._format_telemetry_log(telemetry))
-
-            self.frequency_repository.record_confirmed(telemetry)
-
-            if self.webui:
-                self.webui.add_telemetry(telemetry)
-            if self.udp_output:
-                self.udp_output.send_telemetry(telemetry)
-            if self.mqtt_output:
-                self.mqtt_output.send_telemetry(telemetry)
-            if self.http_output:
-                self.http_output.send_telemetry(telemetry)
-            if self.sondehub_output:
-                self.sondehub_output.send_telemetry(telemetry)
+            self._handle_telemetry(telemetry)
 
         except Exception as e:
             self.logger.error(f"Error handling KA9Q telemetry: {e}", exc_info=True)
@@ -818,4 +651,5 @@ class OpenWXSDR:
         """Handle shutdown signals"""
         self.logger.info(f"Received signal {signum}, shutting down...")
         self.stop()
-        sys.exit(0)
+        from .host_os import requested_exit_code
+        sys.exit(requested_exit_code())   # 0; Windows restart/stop requests use 75/76

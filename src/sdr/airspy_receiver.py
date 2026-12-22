@@ -25,21 +25,14 @@
 #
 #  Airspy Mini / Airspy R2 receiver module for OpenWX.
 #
-#  Implements two receive pipelines:
+#  Legacy single-sonde path (sdr.airspy.decode_mode 'legacy'). Several
+#  sondes in parallel run on owxrx (decode_mode 'owxrx', owx_engine.py).
 #
-#  AirspyPipeline  (legacy)
+#  AirspyPipeline
 #    airspy_rx → sox resampling → 48 kHz int16 IQ → rs1729 decoder
-#    Single-channel, backward-compatible pipeline using sox for
-#    sample-rate conversion.
-#
-#  AirspyChannelizer  (recommended)
-#    airspy_rx → Python DDC + polyphase decimation → N decoder channels
-#    One airspy_rx instance feeds up to N simultaneous rs1729 decoders
-#    via per-sonde phase-continuous digital down-conversion (DDC) and
-#    scipy polyphase resampling to 48 kHz int16 IQ. No sox required.
 #
 #  AirspyReceiver  (high-level controller)
-#    Scan → detect → decode state machine wrapping both pipelines.
+#    Scan → detect → decode state machine around the pipeline.
 #    Supports fixed channels, RX-scan mode, manual decoder control,
 #    runtime configuration and spectrum/status API endpoints for the
 #    OpenWX web interface.
@@ -61,19 +54,15 @@ import subprocess
 import tempfile
 import threading
 import time
-from dataclasses import dataclass, field
 from datetime import datetime
-from math import gcd
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional
 
 import numpy as np
-from scipy import signal as scipy_signal
 
-from .rtlsdr_analyzer import DetectedSignal
 from .signal_metrics import SignalMetrics
 from ..decoders.rs1729_decoder import RS1729Decoder
 from ..decoders.models import (
-    SondeTelemetry, SondePosition, SondeVelocity, SondeEnvironment
+    DetectedSignal, SondeTelemetry, SondePosition, SondeVelocity, SondeEnvironment
 )
 
 
@@ -336,460 +325,6 @@ class AirspyPipeline:
                 except Exception:
                     pass
                 self._pipe_write_fd = None
-
-
-# ---------------------------------------------------------------------------
-# _ChannelizerChannel / AirspyChannelizer — Python DDC multi-channel pipeline
-# ---------------------------------------------------------------------------
-
-@dataclass
-class _ChannelizerChannel:
-    """Per-sonde state stored in AirspyChannelizer._channels."""
-    write_fd:  int    # write end of os.pipe() — channelizer writes 48 kHz int16 IQ
-    offset:    float  # Hz, sonde frequency relative to Airspy center (after PPM)
-    phase_acc: float  # radians, maintained across chunks for phase-continuous DDC
-    metrics:   SignalMetrics = field(default_factory=SignalMetrics)
-    queue:     object = None  # threading.Queue for output chunks (set in __post_init__)
-    # Streaming (overlap-save) resampler state — see _reader_loop. Without this,
-    # resample_poly ran per chunk from a zero filter state, re-introducing a large
-    # anti-alias transient every chunk that corrupted the FSK (decoder never
-    # locked). res_prev = previous chunk's DDC baseband (emitted one chunk late so
-    # both the warm-up history AND a lookahead are real samples); res_hist = the
-    # warm-up samples immediately preceding res_prev.
-    res_prev_r: object = None
-    res_prev_i: object = None
-    res_hist_r: object = None
-    res_hist_i: object = None
-
-    def __post_init__(self):
-        import queue as _queue
-        self.queue = _queue.Queue(maxsize=8)  # ~8 × 20 ms = 160 ms buffering
-
-
-class AirspyChannelizer:
-    """
-    Single airspy_rx → Python DDC + polyphase decimation → N decoder channels.
-
-    One airspy_rx captures at center_freq / sample_rate.  For each registered
-    sonde frequency F the reader thread applies:
-      1. Phase-continuous DDC: mix by exp(-j·2π·(F−Fc)/Fs) → baseband IQ
-      2. scipy.signal.resample_poly (polyphase): sample_rate → 48 kHz
-      3. Write int16 stereo IQ to that channel's os.pipe()
-
-    The RS1729Decoder reads from the pipe's read end as its stdin.
-    """
-
-    # Chunk size: multiple of (sample_rate / 48000) to get exact integer output count.
-    # 6 MSPS → 125:1 decimation → must be a multiple of 125.
-    # 25,000 int16 IQ samples ≈ 4.2 ms per chunk → ~1000 output samples (4 kB on pipe).
-    CHUNK_SAMPLES = 25_000
-    RSSI_CALIBRATION_DB = -14.0
-
-    def __init__(self, center_freq: int, sample_rate: int = 6_000_000,
-                 lna_gain: int = 14, mixer_gain: int = 14, vga_gain: int = 14,
-                 serial: str = '', ppm_correction: int = 0,
-                 airspy_qi_order: bool = False, debug_iq_dump: bool = False):
-        self.debug_iq_dump  = bool(debug_iq_dump)
-        self.center_freq    = center_freq
-        self.sample_rate    = sample_rate
-        self.lna_gain       = min(max(lna_gain,   0), AirspyPipeline.LNA_GAIN_MAX)
-        self.mixer_gain     = min(max(mixer_gain, 0), AirspyPipeline.MIXER_GAIN_MAX)
-        self.vga_gain       = min(max(vga_gain,   0), AirspyPipeline.VGA_GAIN_MAX)
-        self.serial         = serial
-        self.ppm_correction = ppm_correction
-        self.airspy_qi_order = bool(airspy_qi_order)
-        self.logger         = logging.getLogger('AirspyChannelizer')
-
-        # Rational resampling factors: sample_rate / 48000 Hz
-        # 6 MSPS → 1:125  (exact integer, most efficient)
-        # 3 MSPS → 2:125  (rational)
-        # 2.5 MSPS → 48:2500 → simplified via gcd
-        _g             = gcd(48_000, sample_rate)
-        self._res_up   = 48_000 // _g
-        self._res_down = sample_rate // _g
-
-        # Overlap-save history length (input samples) for the streaming resampler.
-        # resample_poly's internal Kaiser filter is 2*10*max(up,down)+1 taps at the
-        # up-sampled rate; its one-sided reach in INPUT samples is that/(2*up). We
-        # round UP to a whole multiple of res_down so every resampled block has an
-        # exact integer output length (no sample-rate drift over time).
-        _filt_len   = 2 * 10 * max(self._res_up, self._res_down) + 1
-        _one_sided  = _filt_len // (2 * self._res_up) + 1
-        self._res_hist_len = ((_one_sided + self._res_down - 1)
-                              // self._res_down) * self._res_down
-
-        self._channels:  Dict[float, _ChannelizerChannel] = {}
-        self._ch_lock    = threading.Lock()
-        self._proc:      Optional[subprocess.Popen] = None
-        self._reader_th: Optional[threading.Thread] = None
-        self._running    = False
-        self._drops      = 0   # count of dropped output blocks (queue full)
-
-    def start(self) -> bool:
-        """Launch airspy_rx at center_freq and start the reader/channelizer thread."""
-        adj_cf = self.center_freq * (1.0 + self.ppm_correction / 1e6)
-        cmd = [
-            'airspy_rx',
-            '-f', f'{adj_cf / 1e6:.6f}',
-            '-a', str(self.sample_rate),
-            '-r', '-',
-            '-l', str(self.lna_gain),
-            '-m', str(self.mixer_gain),
-            '-v', str(self.vga_gain),
-        ]
-        if self.serial:
-            cmd += ['-p', str(self.serial)]
-        self.logger.info(f"Starting: {' '.join(cmd)}")
-        try:
-            self._proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0
-            )
-        except FileNotFoundError:
-            self.logger.error("airspy_rx not found")
-            return False
-
-        time.sleep(0.8)
-        if self._proc.poll() is not None:
-            err = self._proc.stderr.read(300).decode('utf-8', errors='ignore')
-            self.logger.error(f"airspy_rx exited immediately: {err}")
-            return False
-
-        self._running = True
-        self._reader_th = threading.Thread(
-            target=self._reader_loop, name='AirspyChannelizer', daemon=True
-        )
-        self._reader_th.start()
-        threading.Thread(
-            target=self._drain_stderr, args=(self._proc.stderr,), daemon=True
-        ).start()
-        self.logger.info(
-            f"AirspyChannelizer on {self.center_freq/1e6:.3f} MHz, "
-            f"{self.sample_rate/1e6:.1f} MSPS, "
-            f"resample {self._res_down}:{self._res_up}"
-        )
-        return True
-
-    def add_channel(self, frequency: float):
-        """
-        Register a sonde at `frequency` Hz.
-        Returns a readable binary file object (48 kHz int16 IQ) for an RS1729Decoder.
-        """
-        adj_cf   = self.center_freq  * (1.0 + self.ppm_correction / 1e6)
-        adj_freq = frequency         * (1.0 + self.ppm_correction / 1e6)
-        offset   = adj_freq - adj_cf
-        r_fd, w_fd = os.pipe()
-        total_gain_db = float(self.lna_gain + self.mixer_gain + self.vga_gain)
-        ch = _ChannelizerChannel(
-            write_fd=w_fd,
-            offset=offset,
-            phase_acc=0.0,
-            metrics=SignalMetrics(
-                gain_db=total_gain_db,
-                calibration_db=self.RSSI_CALIBRATION_DB,
-            ),
-        )
-        with self._ch_lock:
-            self._channels[frequency] = ch
-        # Start a dedicated pipe-writer thread so the channelizer loop never blocks
-        threading.Thread(
-            target=self._pipe_writer, args=(frequency, ch),
-            name=f'PipeWriter.{frequency/1e6:.3f}', daemon=True
-        ).start()
-        self.logger.info(
-            f"Channel added: {frequency/1e6:.4f} MHz (offset {offset/1e3:+.1f} kHz)"
-        )
-        # open(r_fd) returns an io.FileIO; the OS delivers EOF when write_fd is closed
-        return open(r_fd, 'rb', closefd=True)
-
-    def remove_channel(self, frequency: float):
-        """Signal the writer thread to stop and close the write end of the pipe."""
-        with self._ch_lock:
-            ch = self._channels.pop(frequency, None)
-        if ch:
-            # Sentinel None tells the writer thread to exit
-            try:
-                ch.queue.put_nowait(None)
-            except Exception:
-                pass
-            self.logger.info(f"Channel removed: {frequency/1e6:.4f} MHz")
-
-    def get_channel_metrics_snapshot(self, frequency: float) -> Tuple[Optional[float], Optional[float]]:
-        """Return latest (rssi_dbm, snr_db) for a channel frequency."""
-        with self._ch_lock:
-            ch = self._channels.get(frequency)
-            if ch is None:
-                return None, None
-            return ch.metrics.snapshot()
-
-    def is_alive(self) -> bool:
-        return (self._running and
-                self._proc is not None and
-                self._proc.poll() is None)
-
-    def stop(self):
-        self._running = False
-        with self._ch_lock:
-            freqs = list(self._channels.keys())
-        for f in freqs:
-            self.remove_channel(f)
-        if self._proc and self._proc.poll() is None:
-            try:
-                self._proc.terminate()
-                self._proc.wait(timeout=3)
-            except Exception:
-                try:
-                    self._proc.kill()
-                except Exception:
-                    pass
-        self._proc = None
-        if self._reader_th:
-            self._reader_th.join(timeout=4)
-        self.logger.info("AirspyChannelizer stopped")
-
-    # ------------------------------------------------------------------
-    # Internal reader / channelizer loop
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _pipe_writer(frequency: float, ch: '_ChannelizerChannel'):
-        """Dedicated thread: drains ch.queue and writes to the pipe.
-
-        Diagnostic: enable with sdr.airspy.debug_iq_dump: true (or env
-        OPENWXSDR_IQ_DUMP=1) to also tee the EXACT bytes fed to the decoder to
-        data/logs/ch_dump_<freq>.raw (in the app folder — no /tmp, so it's
-        visible even under systemd PrivateTmp). Test it offline with:
-          decoders/rs1729/rs41mod -vv --ptu2 --json --ecc2 --IQ 0.0 \
-              data/logs/ch_dump_<freq>.raw 48000 16
-        Decodes there => channelizer IQ is good (issue is real-time/pipe). No
-        decode => the DDC output itself is the problem.
-        """
-        import queue as _queue
-        logger = logging.getLogger(f'AirspyCh.{frequency/1e6:.3f}')
-        dump = None
-        if self.debug_iq_dump or os.environ.get('OPENWXSDR_IQ_DUMP'):
-            try:
-                os.makedirs('data/logs', exist_ok=True)
-                dump_path = os.path.abspath(
-                    f"data/logs/ch_dump_{frequency/1e6:.3f}.raw")
-                dump = open(dump_path, 'wb')
-                logger.info(f"IQ dump enabled -> {dump_path} (48 kHz int16 IQ)")
-            except OSError as exc:
-                logger.warning(f"IQ dump could not open file: {exc}")
-                dump = None
-        while True:
-            try:
-                item = ch.queue.get(timeout=2.0)
-            except _queue.Empty:
-                continue
-            if item is None:   # sentinel — time to exit
-                break
-            try:
-                os.write(ch.write_fd, item)
-            except OSError:
-                break  # decoder closed read-end
-            if dump is not None:
-                try:
-                    dump.write(item)
-                except OSError:
-                    pass
-        try:
-            os.close(ch.write_fd)
-        except OSError:
-            pass
-        if dump is not None:
-            try:
-                dump.close()
-            except OSError:
-                pass
-        logger.debug(f"PipeWriter exited for {frequency/1e6:.4f} MHz")
-
-    def _reader_loop(self):
-        chunk_bytes = self.CHUNK_SAMPLES * 4   # int16 I/Q interleaved (order depends on airspy_qi_order)
-        inv_32768 = np.float32(1.0 / 32768.0)
-        _chunk_count = 0
-        _DIAG_CHUNKS = 5   # log IQ stats for the first N chunks
-
-        while self._running:
-            # Accumulate a full chunk (may require multiple reads)
-            buf = bytearray()
-            while len(buf) < chunk_bytes and self._running:
-                try:
-                    more = self._proc.stdout.read(chunk_bytes - len(buf))
-                except Exception:
-                    break
-                if not more:
-                    break
-                buf.extend(more)
-
-            if len(buf) < chunk_bytes:
-                break   # airspy_rx died or short read
-
-            # Parse int16 IQ -> float32 using configured interleave order.
-            raw   = np.frombuffer(buf, dtype=np.int16).reshape(-1, 2)
-            if self.airspy_qi_order:
-                iq_i = raw[:, 0].astype(np.float32) * inv_32768
-                iq_r = raw[:, 1].astype(np.float32) * inv_32768
-            else:
-                iq_r = raw[:, 0].astype(np.float32) * inv_32768
-                iq_i = raw[:, 1].astype(np.float32) * inv_32768
-            n     = len(iq_r)
-
-            _chunk_count += 1
-            if _chunk_count <= _DIAG_CHUNKS:
-                self.logger.info(
-                    f"IQ sanity [chunk {_chunk_count}]: "
-                    f"I min={iq_r.min():.4f} max={iq_r.max():.4f} std={iq_r.std():.4f} | "
-                    f"Q min={iq_i.min():.4f} max={iq_i.max():.4f} std={iq_i.std():.4f}"
-                )
-            elif _chunk_count % 2400 == 0:   # every ~10 s at 240 chunks/s
-                self.logger.info(
-                    f"Channelizer alive: {_chunk_count} chunks processed "
-                    f"({_chunk_count * self.CHUNK_SAMPLES / self.sample_rate:.0f} s)"
-                )
-
-            # Snapshot active channels (avoids holding lock during heavy computation).
-            # ch is the live object; only this reader thread mutates its DDC/resampler
-            # state, so reading/updating it outside the membership lock is safe.
-            with self._ch_lock:
-                snapshot = {
-                    f: (ch.offset, ch.phase_acc, ch.queue, ch)
-                    for f, ch in self._channels.items()
-                }
-
-            for freq, (offset, phase_acc, ch_queue, ch_obj) in snapshot.items():
-                try:
-                    # Log phase accumulator at chunk start (first 2 chunks for > 1 MHz offset)
-                    if _chunk_count <= _DIAG_CHUNKS and offset > 1000000:
-                        self.logger.info(
-                            f"Chunk start [{freq/1e6:.4f} MHz, chunk {_chunk_count}]: "
-                            f"phase_acc_in={phase_acc:.6f} rad"
-                        )
-
-                    # ---- Phase-continuous DDC (float32 phasors, float64 accumulator) ----
-                    step   = 2.0 * np.pi * offset / self.sample_rate   # float64 scalar
-                    
-                    # Diagnostics for problematic channels (large positive offset, chunk 1-2 only)
-                    if _chunk_count <= 2 and offset > 1000000:
-                        self.logger.info(
-                            f"DDC setup [f={freq/1e6:.4f} MHz, chunk {_chunk_count}]: "
-                            f"offset={offset/1e3:.1f} kHz, phase_acc={phase_acc:.4f} rad, "
-                            f"step={step:.6f} rad, step*n={step*n:.1f} rad (cycles={(step*n)/(2*np.pi):.1f})"
-                        )
-                    
-                    # Keep phase values bounded for trig precision and long-session stability.
-                    phases = ((phase_acc + step * np.arange(n)) % (2.0 * np.pi)).astype(np.float32)
-                    cos_p  = np.cos(phases)        # float32 NEON-vectorised on ARM; cos/sin are 2π-periodic
-                    sin_p  = np.sin(phases)
-                    # Wrap the accumulator itself to prevent unbounded growth/drift.
-                    new_acc = float((phase_acc + step * n) % (2.0 * np.pi))
-
-                    # (I + jQ) × exp(-jφ) = (I cosφ + Q sinφ) + j(Q cosφ − I sinφ)
-                    mixed_r = iq_r * cos_p + iq_i * sin_p
-                    mixed_i = iq_i * cos_p - iq_r * sin_p
-
-                    # ---- Streaming (overlap-save) polyphase resampling ----------
-                    # resample_poly is stateless, so calling it per chunk restarts
-                    # its long anti-alias filter from zero every chunk → a transient
-                    # that corrupts the FSK (decoder never locks). Instead we emit
-                    # the PREVIOUS chunk resampled inside a buffer that has REAL
-                    # samples on both sides — res_hist (warm-up) before it and this
-                    # chunk's head as lookahead after it — so both filter edges are
-                    # settled. One-chunk (~2.5 ms) latency; sample-rate is drift-free
-                    # because history and chunk are whole multiples of res_down.
-                    H = self._res_hist_len
-                    if ch_obj.res_prev_r is None:
-                        # Prime: stash this chunk, emit nothing yet.
-                        with self._ch_lock:
-                            if freq in self._channels:
-                                self._channels[freq].phase_acc = new_acc
-                                self._channels[freq].res_prev_r = mixed_r
-                                self._channels[freq].res_prev_i = mixed_i
-                                self._channels[freq].res_hist_r = np.zeros(H, np.float32)
-                                self._channels[freq].res_hist_i = np.zeros(H, np.float32)
-                        continue
-
-                    prev_r, prev_i = ch_obj.res_prev_r, ch_obj.res_prev_i
-                    hist_r, hist_i = ch_obj.res_hist_r, ch_obj.res_hist_i
-                    look = min(H, len(mixed_r))
-                    buf_r = np.concatenate((hist_r, prev_r, mixed_r[:look]))
-                    buf_i = np.concatenate((hist_i, prev_i, mixed_i[:look]))
-                    full_r = scipy_signal.resample_poly(
-                        buf_r.astype(np.float64), self._res_up, self._res_down,
-                        window=('kaiser', 8.0)).astype(np.float32)
-                    full_i = scipy_signal.resample_poly(
-                        buf_i.astype(np.float64), self._res_up, self._res_down,
-                        window=('kaiser', 8.0)).astype(np.float32)
-                    drop_pre = H * self._res_up // self._res_down
-                    out_len  = len(prev_r) * self._res_up // self._res_down
-                    dec_r = full_r[drop_pre:drop_pre + out_len]
-                    dec_i = full_i[drop_pre:drop_pre + out_len]
-                    # New warm-up = tail of the chunk we just emitted; carry current.
-                    new_hist_r = (prev_r[-H:] if len(prev_r) >= H
-                                  else np.concatenate((hist_r, prev_r))[-H:])
-                    new_hist_i = (prev_i[-H:] if len(prev_i) >= H
-                                  else np.concatenate((hist_i, prev_i))[-H:])
-
-                    # Log DDC output amplitude for first few chunks to verify signal
-                    if _chunk_count <= _DIAG_CHUNKS:
-                        rms = float(np.sqrt(np.mean(dec_r**2 + dec_i**2)))
-                        self.logger.info(
-                            f"DDC RMS [{freq/1e6:.4f} MHz, chunk {_chunk_count}]: {rms:.6f}"
-                        )
-
-                    # Advance DDC + resampler state.
-                    with self._ch_lock:
-                        if freq in self._channels:
-                            self._channels[freq].phase_acc = new_acc
-                            self._channels[freq].res_prev_r = mixed_r
-                            self._channels[freq].res_prev_i = mixed_i
-                            self._channels[freq].res_hist_r = new_hist_r
-                            self._channels[freq].res_hist_i = new_hist_i
-                            self._channels[freq].metrics.update_iq(dec_r, dec_i)
-                            if _chunk_count <= _DIAG_CHUNKS and offset > 1000000:
-                                self.logger.info(
-                                    f"Chunk end [{freq/1e6:.4f} MHz, chunk {_chunk_count}]: "
-                                    f"phase_acc_out={new_acc:.6f} rad (wrapped, +{step*n:.1f} rad)"
-                                )
-
-                    # Convert to int16 stereo IQ (I, Q interleaved)
-                    n_out = len(dec_r)
-                    out = np.empty(n_out * 2, dtype=np.int16)
-                    out[0::2] = np.clip(dec_r * np.float32(32767.0),
-                                        -32768, 32767).astype(np.int16)
-                    out[1::2] = np.clip(dec_i * np.float32(32767.0),
-                                        -32768, 32767).astype(np.int16)
-
-                    # Non-blocking enqueue; drop if queue is full (slow decoder).
-                    # Dropped output = a GAP in the decoder's IQ stream, which
-                    # breaks FSK sync — log it so a real-time overload is visible
-                    # instead of silently producing zero frames.
-                    try:
-                        ch_queue.put_nowait(out.tobytes())
-                    except Exception:
-                        self._drops += 1
-                        if self._drops == 1 or self._drops % 200 == 0:
-                            self.logger.warning(
-                                f"Channelizer output queue full — dropped "
-                                f"{self._drops} block(s); decoder IQ has gaps "
-                                f"(real-time overload?)"
-                            )
-
-                except Exception as exc:
-                    self.logger.debug(f"Channel {freq/1e6:.4f} MHz DDC error: {exc}")
-
-        self._running = False
-        self.logger.info("Channelizer reader loop ended")
-
-    @staticmethod
-    def _drain_stderr(stream):
-        logger = logging.getLogger('AirspyChannelizer.stderr')
-        try:
-            for line in stream:
-                msg = line.rstrip(b'\n').decode('utf-8', errors='ignore')
-                if msg:
-                    logger.debug(msg)
-        except Exception:
-            pass
 
 
 # ---------------------------------------------------------------------------
@@ -1167,6 +702,7 @@ class AirspyReceiver:
         self.telemetry_callback = telemetry_callback
         self.logger             = logging.getLogger('AirspyReceiver')
         self.running            = False
+        self._stop_evt          = threading.Event()  # wakes the scan-interval waits on stop()
         self.lock               = threading.Lock()   # web_server.py compatibility
         self._consecutive_scan_failures = 0
 
@@ -1179,7 +715,7 @@ class AirspyReceiver:
         self._serial        = str(airspy_cfg.get('serial', ''))
         self._center_freq   = int(airspy_cfg.get('center_freq', 404_000_000))
         self._sample_rate   = int(airspy_cfg.get('sample_rate', 2_500_000))
-        self._decode_mode   = str(airspy_cfg.get('decode_mode', 'legacy')).strip().lower()
+        self._decode_mode   = 'legacy'   # 'owxrx' runs in owx_engine.py, not here
         self._airspy_qi_order = bool(airspy_cfg.get('airspy_qi_order', False))
         self._legacy_snap_hz = int(airspy_cfg.get('legacy_snap_hz', 10_000))
         self._legacy_probe_offsets_hz = [
@@ -1200,8 +736,6 @@ class AirspyReceiver:
         self._scan_min_bw_hz = int(airspy_cfg.get('scan_min_bw_hz', 2_400))
         self._birdie_snr_db  = float(airspy_cfg.get('birdie_reject_snr_db', 12.0))
         self._birdie_min_bw_hz = int(airspy_cfg.get('birdie_reject_bw_hz', 4_500))
-        # Diagnostic: tee channelizer decoder-input IQ to data/logs/ch_dump_*.raw
-        self._debug_iq_dump  = bool(airspy_cfg.get('debug_iq_dump', False))
         self._ppm           = int(airspy_cfg.get('ppm_correction', 0))
         self._scan_interval = det_cfg.get('airspy_scan_interval',
                               rx_cfg.get('scan_interval', 15))
@@ -1271,7 +805,7 @@ class AirspyReceiver:
         # lower threshold of 8–10 dB is appropriate.
         self._scan_threshold = self._snr_threshold
 
-        self._max_decoders  = int(airspy_cfg.get('max_decoders', 4))
+        self._max_decoders  = 1          # one airspy_rx | sox pipeline at a time
 
         # Clamp adaptive scan-gain settings to valid hardware limits.
         self._scan_gain = min(max(self._scan_gain, 0), AirspyPipeline.LNA_GAIN_MAX)
@@ -1282,21 +816,12 @@ class AirspyReceiver:
 
         # Multi-channel decode state
         self._state:        str   = self.STATE_IDLE
-        self._channelizer:  Optional[AirspyChannelizer]        = None
         self._legacy_pipeline: Optional[AirspyPipeline]        = None
         self._decoders:     Dict[float, RS1729Decoder]          = {}
         self._dec_types:    Dict[float, str]                    = {}
         self._dec_starts:   Dict[float, float]                  = {}
         self._dec_strengths_db: Dict[float, float]              = {}
         self._manual_decoders: Dict[float, Optional[float]]     = {}  # freq -> duration_seconds (None=infinite)
-
-        if self._decode_mode not in ('legacy', 'channelizer'):
-            self.logger.warning(
-                f"Unknown Airspy decode_mode '{self._decode_mode}', falling back to legacy"
-            )
-            self._decode_mode = 'legacy'
-        if self._decode_mode == 'legacy':
-            self._max_decoders = 1
 
         # Legacy single-channel compat attrs (updated to last added channel)
         self._cur_freq:     Optional[float] = None
@@ -1317,7 +842,7 @@ class AirspyReceiver:
     # ------------------------------------------------------------------
 
     def initialize(self) -> bool:
-        """Verify airspy_rx is installed (sox no longer required — Python channelizer)."""
+        """Verify airspy_rx is installed."""
         try:
             subprocess.run(['airspy_rx', '--help'], capture_output=True, timeout=3)
         except FileNotFoundError:
@@ -1334,7 +859,6 @@ class AirspyReceiver:
             f"rate={self._sample_rate/1e6:.1f} MSPS, "
             f"gain={self._gain}, ppm={self._ppm}, "
             f"max_decoders={self._max_decoders}, "
-            f"iq_order={'QI' if self._airspy_qi_order else 'IQ'}, "
             f"decode_mode={self._decode_mode}, "
             f"legacy_snap_hz={self._legacy_snap_hz}, "
             f"startup_timeout={self._startup_timeout}s"
@@ -1343,6 +867,7 @@ class AirspyReceiver:
 
     def start(self):
         self.running = True
+        self._stop_evt.clear()
         self._thread = threading.Thread(
             target=self._run, daemon=True, name='AirspyReceiver'
         )
@@ -1435,7 +960,7 @@ class AirspyReceiver:
             # Start instant decode channels immediately
             if instant_decode:
                 fixed_entries = instant_decode
-                if self._decode_mode == 'legacy' and len(fixed_entries) > 1:
+                if len(fixed_entries) > 1:
                     self.logger.warning(
                         "Airspy legacy decode_mode supports one active decoder; using only the first fixed channel"
                     )
@@ -1510,6 +1035,7 @@ class AirspyReceiver:
 
     def stop(self):
         self.running = False
+        self._stop_evt.set()
         self._rx_scan_running = False  # Stop RX Scan thread
         self._teardown_decode()
         if self._thread:
@@ -1535,8 +1061,8 @@ class AirspyReceiver:
         """Return {freq: ActiveDecoder} snapshot — compatible with RTLSDRDeviceManager."""
         if self._state != self.STATE_DECODING or not self._decoders:
             return {}
-        from .device_manager import ActiveDecoder
-        active_pipeline = self._channelizer or self._legacy_pipeline
+        from ..decoders.models import ActiveDecoder
+        active_pipeline = self._legacy_pipeline
         result = {}
         for freq, decoder in self._decoders.items():
             start_t = self._dec_starts.get(freq, 0.0)
@@ -1606,8 +1132,6 @@ class AirspyReceiver:
                         self.logger.warning(f"Error stopping legacy pipeline: {e}")
                     self._legacy_pipeline = None
                 
-                if self._channelizer:
-                    self._channelizer.remove_channel(frequency)
                 self._dec_types.pop(frequency, None)
                 self._dec_starts.pop(frequency, None)
                 self._dec_strengths_db.pop(frequency, None)
@@ -1640,7 +1164,7 @@ class AirspyReceiver:
                     self._decode_cycle()
             except Exception as exc:
                 self.logger.error(f"Receiver loop error: {exc}", exc_info=True)
-                time.sleep(5)
+                self._stop_evt.wait(5)
 
     def _scan_cycle(self):
         if self._decoders or self._transitioning:
@@ -1679,7 +1203,7 @@ class AirspyReceiver:
                     "consecutive scan failures (airspy_open() failed / not found) — "
                     "showing error state in the web UI, will keep retrying in the background"
                 )
-            time.sleep(self._scan_interval)
+            self._stop_evt.wait(self._scan_interval)
             return
 
         if self._consecutive_scan_failures >= self.MAX_CONSECUTIVE_SCAN_FAILURES:
@@ -1745,26 +1269,14 @@ class AirspyReceiver:
                     f"skipping {sig.frequency/1e6:.4f} MHz"
                 )
                 break
-            # Classify by dft_detect correlation (same engine as the RTL path)
-            # before committing a decoder; None → _add_channel uses the
-            # bandwidth fallback.
-            #
-            # ONLY in legacy mode. In channelizer mode a single airspy_rx is held
-            # open continuously by the channelizer, so opening a SECOND airspy_rx
-            # here for the classification clip is architecturally wrong: the
-            # back-to-back scan→clip→channelizer device opens leave the Airspy in
-            # a degraded state (observed: DDC RMS collapses to ~0.002, decoder
-            # healthy but zero frames). Channelizer mode keeps the pre-1.0.62
-            # bandwidth classification.
-            override = None
-            if self._decode_mode != 'channelizer':
-                override = self._classify_with_dft(sig)
-            self._add_channel(sig, override_type=override)
+            # Classify by dft_detect correlation before committing a decoder;
+            # None → _add_channel uses the bandwidth fallback.
+            self._add_channel(sig, override_type=self._classify_with_dft(sig))
 
         if self._decoders:
             return  # state already set to DECODING by _add_channel
 
-        time.sleep(self._scan_interval)
+        self._stop_evt.wait(self._scan_interval)
 
     @staticmethod
     def _merge_detected_signals(primary: List[DetectedSignal],
@@ -1791,7 +1303,7 @@ class AirspyReceiver:
 
     def _normalize_detected_signal(self, sig: DetectedSignal) -> DetectedSignal:
         """Snap auto-detected frequencies to a sane decode grid in legacy mode."""
-        if self._decode_mode != 'legacy' or self._legacy_snap_hz <= 0:
+        if self._legacy_snap_hz <= 0:
             return sig
 
         snapped = round(sig.frequency / self._legacy_snap_hz) * self._legacy_snap_hz
@@ -1812,7 +1324,7 @@ class AirspyReceiver:
             self._cleanup_all()
             return
 
-        if self._decode_mode == 'legacy' and self._legacy_probe_state:
+        if self._legacy_probe_state:
             for freq, decoder in list(self._decoders.items()):
                 start_t = self._dec_starts.get(freq, time.time())
                 if decoder.frame_count == 0 and (time.time() - start_t) >= self._startup_timeout:
@@ -1868,8 +1380,6 @@ class AirspyReceiver:
                 dead.append(freq)
 
         for freq in dead:
-            if self._channelizer:
-                self._channelizer.remove_channel(freq)
             self._decoders.pop(freq, None)
             self._dec_types.pop(freq, None)
             self._dec_starts.pop(freq, None)
@@ -1881,7 +1391,7 @@ class AirspyReceiver:
             return
 
         # Check that the underlying hardware process is still alive
-        active_pipeline = self._channelizer or self._legacy_pipeline
+        active_pipeline = self._legacy_pipeline
         if active_pipeline and not active_pipeline.is_alive():
             self.logger.warning("Airspy decode pipeline died — returning to scan")
             self._cleanup_all()
@@ -2058,109 +1568,50 @@ class AirspyReceiver:
         mixer = min(self._gain, AirspyPipeline.MIXER_GAIN_MAX)
         vga   = min(self._gain, AirspyPipeline.VGA_GAIN_MAX)
 
-        if self._decode_mode == 'legacy':
-            if self._decoders and sig.frequency not in self._decoders:
-                self.logger.info(
-                    f"Airspy legacy mode retuning to {sig.frequency/1e6:.4f} MHz "
-                    f"from {next(iter(self._decoders))/1e6:.4f} MHz"
-                )
-                self._cleanup_all()
-                # Wait for device to be fully released before starting new pipeline
-                time.sleep(1.0)
-
-            # Retry loop to handle device contention
-            pipeline_started = False
-            max_retries = 3
-            for attempt in range(max_retries):
-                self._legacy_pipeline = AirspyPipeline(
-                    frequency=sig.frequency,
-                    sample_rate=self._sample_rate,
-                    serial=self._serial,
-                    lna_gain=lna,
-                    mixer_gain=mixer,
-                    vga_gain=vga,
-                    ppm_correction=self._ppm,
-                )
-                if self._legacy_pipeline.start():
-                    pipeline_started = True
-                    break
-                else:
-                    self.logger.warning(
-                        f"Airspy legacy pipeline start failed (attempt {attempt+1}/{max_retries})"
-                    )
-                    self._legacy_pipeline = None
-                    if attempt < max_retries - 1:
-                        time.sleep(0.5)  # Wait before retry
-            
-            if not pipeline_started:
-                self.logger.error("Airspy legacy pipeline failed to start after retries")
-                return False
-
-            stream = self._legacy_pipeline.get_audio_stream()
-            if stream is None:
-                self.logger.error("Airspy legacy pipeline did not provide an audio stream")
-                self._legacy_pipeline.stop()
-                self._legacy_pipeline = None
-                return False
-
-            _freq = sig.frequency
-            _type = sonde_type
-            decoder = RS1729Decoder(frequency=sig.frequency, sonde_type=sonde_type)
-            decoder.set_frame_callback(
-                lambda data: self._on_frame(data, decoder_freq=_freq, decoder_type=_type)
-            )
-            if not decoder.start(audio_stream=stream):
-                self.logger.error(
-                    f"RS1729 decoder failed to start for {sig.frequency/1e6:.4f} MHz"
-                )
-                self._legacy_pipeline.stop()
-                self._legacy_pipeline = None
-                return False
-
-            self._legacy_probe_state = probe_state or self._build_legacy_probe_state(
-                sig.frequency, sonde_type
-            )
-
-            self._decoders[sig.frequency]   = decoder
-            self._dec_types[sig.frequency]  = sonde_type
-            self._dec_starts[sig.frequency] = time.time()
-            self._dec_strengths_db[sig.frequency] = float(sig.strength)
-            # Track manual decoders: -1 = auto-detected, None/0 = infinite, >0 = timed
-            if manual_duration_seconds != -1:
-                self._manual_decoders[sig.frequency] = manual_duration_seconds
-            self._cur_freq     = sig.frequency
-            self._cur_type     = sonde_type
-            self._decode_start = self._dec_starts[sig.frequency]
-            self._last_frame_t = 0.0
-            self._state        = self.STATE_DECODING
-
+        if self._decoders and sig.frequency not in self._decoders:
             self.logger.info(
-                f"Decoding {sonde_type} at {sig.frequency/1e6:.4f} MHz "
-                f"(Airspy legacy pipeline)"
+                f"Airspy legacy mode retuning to {sig.frequency/1e6:.4f} MHz "
+                f"from {next(iter(self._decoders))/1e6:.4f} MHz"
             )
-            return True
+            self._cleanup_all()
+            # Wait for device to be fully released before starting new pipeline
+            time.sleep(1.0)
 
-        # Start channelizer if not already running
-        if self._channelizer is None:
-            self._channelizer = AirspyChannelizer(
-                center_freq=self._center_freq,
+        # Retry loop to handle device contention
+        pipeline_started = False
+        max_retries = 3
+        for attempt in range(max_retries):
+            self._legacy_pipeline = AirspyPipeline(
+                frequency=sig.frequency,
                 sample_rate=self._sample_rate,
-                lna_gain=lna, mixer_gain=mixer, vga_gain=vga,
                 serial=self._serial,
+                lna_gain=lna,
+                mixer_gain=mixer,
+                vga_gain=vga,
                 ppm_correction=self._ppm,
-                airspy_qi_order=self._airspy_qi_order,
-                debug_iq_dump=self._debug_iq_dump,
             )
-            if not self._channelizer.start():
-                self.logger.error("AirspyChannelizer failed to start")
-                self._channelizer = None
-                return False
-
-        stream = self._channelizer.add_channel(sig.frequency)
-        if stream is None:
+            if self._legacy_pipeline.start():
+                pipeline_started = True
+                break
+            else:
+                self.logger.warning(
+                    f"Airspy legacy pipeline start failed (attempt {attempt+1}/{max_retries})"
+                )
+                self._legacy_pipeline = None
+                if attempt < max_retries - 1:
+                    time.sleep(0.5)  # Wait before retry
+        
+        if not pipeline_started:
+            self.logger.error("Airspy legacy pipeline failed to start after retries")
             return False
 
-        # Capture per-channel values for the callback closure
+        stream = self._legacy_pipeline.get_audio_stream()
+        if stream is None:
+            self.logger.error("Airspy legacy pipeline did not provide an audio stream")
+            self._legacy_pipeline.stop()
+            self._legacy_pipeline = None
+            return False
+
         _freq = sig.frequency
         _type = sonde_type
         decoder = RS1729Decoder(frequency=sig.frequency, sonde_type=sonde_type)
@@ -2171,8 +1622,13 @@ class AirspyReceiver:
             self.logger.error(
                 f"RS1729 decoder failed to start for {sig.frequency/1e6:.4f} MHz"
             )
-            self._channelizer.remove_channel(sig.frequency)
+            self._legacy_pipeline.stop()
+            self._legacy_pipeline = None
             return False
+
+        self._legacy_probe_state = probe_state or self._build_legacy_probe_state(
+            sig.frequency, sonde_type
+        )
 
         self._decoders[sig.frequency]   = decoder
         self._dec_types[sig.frequency]  = sonde_type
@@ -2181,8 +1637,6 @@ class AirspyReceiver:
         # Track manual decoders: -1 = auto-detected, None/0 = infinite, >0 = timed
         if manual_duration_seconds != -1:
             self._manual_decoders[sig.frequency] = manual_duration_seconds
-
-        # Keep legacy compat attrs pointing at the most-recently added channel
         self._cur_freq     = sig.frequency
         self._cur_type     = sonde_type
         self._decode_start = self._dec_starts[sig.frequency]
@@ -2191,7 +1645,7 @@ class AirspyReceiver:
 
         self.logger.info(
             f"Decoding {sonde_type} at {sig.frequency/1e6:.4f} MHz "
-            f"(Airspy, {len(self._decoders)} active channel(s))"
+            f"(Airspy legacy pipeline)"
         )
         return True
 
@@ -2200,7 +1654,7 @@ class AirspyReceiver:
     # ------------------------------------------------------------------
 
     def _cleanup_all(self):
-        """Stop all active decoders and the channelizer; return to IDLE."""
+        """Stop all active decoders and the pipeline; return to IDLE."""
         for decoder in list(self._decoders.values()):
             try:
                 decoder.stop()
@@ -2218,12 +1672,6 @@ class AirspyReceiver:
             except Exception:
                 pass
             self._legacy_pipeline = None
-        if self._channelizer:
-            try:
-                self._channelizer.stop()
-            except Exception:
-                pass
-            self._channelizer = None
         self._cur_freq = None
         self._cur_type = None
         self._state    = self.STATE_IDLE
@@ -2280,9 +1728,7 @@ class AirspyReceiver:
 
             live_rssi = None
             live_snr = None
-            if decoder_freq is not None and self._channelizer is not None:
-                live_rssi, live_snr = self._channelizer.get_channel_metrics_snapshot(decoder_freq)
-            elif self._legacy_pipeline is not None and hasattr(self._legacy_pipeline, 'get_signal_metrics_snapshot'):
+            if self._legacy_pipeline is not None and hasattr(self._legacy_pipeline, 'get_signal_metrics_snapshot'):
                 live_rssi, live_snr = self._legacy_pipeline.get_signal_metrics_snapshot()
 
             rssi_db = None
@@ -2315,13 +1761,18 @@ class AirspyReceiver:
                 except ValueError:
                     pass
 
+            # 2.0.18.009: the sonde's own time from the rs1729 JSON (with its
+            # fraction of a second), not the receiver clock; without one the
+            # frame is shown but kept off SondeHub (sonde_time=False).
+            decoded_dt = frame_data.get('decoded_datetime')
+            sonde_time = isinstance(decoded_dt, datetime)
             position = None
             if 'lat' in frame_data and 'lon' in frame_data and 'alt' in frame_data:
                 position = SondePosition(
                     latitude=frame_data['lat'],
                     longitude=frame_data['lon'],
                     altitude=frame_data['alt'],
-                    datetime=datetime.utcnow()
+                    datetime=decoded_dt if sonde_time else datetime.utcnow()
                 )
 
             velocity = None
@@ -2355,7 +1806,10 @@ class AirspyReceiver:
                 satellites=frame_data.get('sats'),
                 timestamp=datetime.utcnow(),
                 decoder_name='rs1729',
-                decoder_version='rs1729'
+                decoder_version='rs1729',
+                ref_datetime=frame_data.get('ref_datetime'),
+                ref_position=frame_data.get('ref_position'),
+                sonde_time=sonde_time,
             )
 
             if self.telemetry_callback:

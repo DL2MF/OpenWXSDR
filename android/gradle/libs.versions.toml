@@ -1,0 +1,14 @@
+[versions]
+# Same AGP / Kotlin as OpenWXDroid, so one Android Studio builds both.
+agp = "8.8.2"
+kotlin = "2.1.21"
+chaquopy = "16.1.0"
+coreKtx = "1.16.0"
+
+[libraries]
+androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "coreKtx" }
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }
+kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
+chaquopy = { id = "com.chaquo.python", version.ref = "chaquopy" }

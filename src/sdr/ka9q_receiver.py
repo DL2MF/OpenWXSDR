@@ -443,7 +443,6 @@ class KA9QReceiver:
             padding = (byte0 >> 5) & 0x01
             extension = (byte0 >> 4) & 0x01
             csrc_count = byte0 & 0x0F
-            marker = (byte1 >> 7) & 0x01
             payload_type = byte1 & 0x7F
             
             # Validate RTP version
@@ -550,7 +549,6 @@ class KA9QReceiver:
             if ssrc in self.active_decoders:
                 # Send to fsk_demod process (which feeds decoder)
                 fsk_proc = getattr(self, 'fsk_processes', {}).get(ssrc)
-                decoder = self.active_decoders[ssrc]
                 
                 if not fsk_proc:
                     self.logger.error(f"SSRC {ssrc:08x} in active_decoders but fsk_proc is None! (fsk_processes has {len(getattr(self, 'fsk_processes', {}))} entries)")
@@ -1488,6 +1486,18 @@ class KA9QReceiver:
                 if ssrc not in self.scan_channels
             ]
     
+    def get_worker_status(self) -> List[Dict]:
+        """Receiver rows for the web UI (same shape as owx_engine's)."""
+        streams, decoders = self.get_stream_count(), self.get_decoder_count()
+        row = {'serial': 'ka9q-radio', 'frequency': None, 'sonde_serial': None,
+               'decoder_mode': 'ka9q', 'active_channels': decoders, 'max_channels': 0}
+        if streams > 0:
+            row.update(state='DECODING', sonde_type='RS41',
+                       freq_label=f'{streams} stream(s), {decoders} decoder(s) active')
+        else:
+            row.update(state='IDLE', sonde_type=None, freq_label='Listening for multicast (239.1.2.3:5004)')
+        return [row]
+
     def get_stream_count(self) -> int:
         """Get number of active streams"""
         return len(self.get_active_streams())

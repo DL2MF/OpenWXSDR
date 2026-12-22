@@ -39,6 +39,8 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
     
     <!-- Leaflet CSS -->
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <!-- 2.0.17.002 Sondeview sidebar + OpenWX.de popup style -->
+    <link rel="stylesheet" href="/static/css/sonde-sidebar.css?v={{ static_js_v }}" />
 
     <!-- Chart.js for spectrum plot -->
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
@@ -381,6 +383,89 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
             color: #212529;
         }
         
+        /* 2.0.16.029 sidebar: System Statistics header + Active/Total sondes
+           and frames tiles stay on top; the Active Radiosondes header sticks
+           below them while its list scrolls. */
+        .sidebar-sticky-top {
+            position: sticky;
+            top: 0;
+            z-index: 20;
+            background: white;
+        }
+        .stats-grid.stats-grid-top {
+            padding: 20px 20px 10px;
+        }
+        .stats-grid.stats-grid-more {
+            padding: 5px 20px 20px;
+        }
+        .sonde-section-header {
+            position: sticky;
+            top: var(--owx-sticky-h, 0px);
+            z-index: 15;
+        }
+        .sonde-sort-btn {
+            font-size: 12px;
+            padding: 1px 7px;
+            line-height: 1.4;
+        }
+        .sonde-sort-btn.active {
+            background: #0dcaf0;
+            border-color: #0dcaf0;
+            color: #fff;
+        }
+
+        /* Sonde tile: full view and a one-row compact view (serial, frequency,
+           ascent/descent, type). Tiles collapse one at a time while scrolling
+           down (.is-compact, see initSidebarScroll). */
+        .sonde-full, .sonde-compact {
+            display: grid;
+            transition: grid-template-rows 0.28s ease, opacity 0.28s ease;
+        }
+        .sonde-full { grid-template-rows: 1fr; }
+        .sonde-compact { grid-template-rows: 0fr; opacity: 0; }
+        .sonde-full > div, .sonde-compact > div { min-height: 0; }
+        .sonde-compact > div,
+        .sonde-lists.compact .sonde-full > div,
+        .sonde-lists.sonde-anim .sonde-full > div { overflow: hidden; }
+        .sonde-lists.compact .sonde-full { grid-template-rows: 0fr; opacity: 0; }
+        .sonde-lists.compact .sonde-compact { grid-template-rows: 1fr; opacity: 1; }
+        .sonde-lists .sonde-list .sonde-card {
+            transition: all 0.2s ease, padding 0.28s ease, margin 0.28s ease;
+        }
+        .sonde-lists.compact .sonde-list .sonde-card {
+            padding: 6px 12px;
+            margin-bottom: 6px;
+        }
+        /* 2.0.16.035: single collapsed tiles, pinned in a stack under the header */
+        .sonde-card.is-compact .sonde-full { grid-template-rows: 0fr; opacity: 0; }
+        .sonde-card.is-compact .sonde-full > div { overflow: hidden; }
+        .sonde-card.is-compact .sonde-compact { grid-template-rows: 1fr; opacity: 1; }
+        .sonde-lists .sonde-list .sonde-card.is-compact {
+            padding: 6px 12px;
+            margin-bottom: 6px;
+            position: sticky;
+            z-index: 14;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.08);
+        }
+        .sonde-lists .sonde-list.stack-free .sonde-card.is-compact { position: relative; top: auto !important; }
+        .sonde-lists .sonde-list .sonde-card.no-anim,
+        .sonde-card.no-anim .sonde-full, .sonde-card.no-anim .sonde-compact { transition: none !important; }
+        .sonde-compact-row {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            font-size: 13px;
+            white-space: nowrap;
+        }
+        .sonde-compact-row .sonde-serial {
+            font-size: 14px;
+            flex: 1 1 auto;
+            min-width: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .sonde-compact-row .data-item { flex: 0 0 auto; }
+
         .no-sondes {
             text-align: center;
             padding: 40px 20px;
@@ -458,6 +543,14 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
             justify-content: center;
             padding: 0;
         }
+
+        /* 2.0.18.004: title, RX Statistics and reset stay in one row (narrow
+           panels, e.g. the Android tablet); the title gives way first */
+        .owx-sh-row { flex-wrap: nowrap; gap: 6px; }
+        .owx-sh-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .owx-sh-actions { display: flex; flex-wrap: nowrap; align-items: center; flex-shrink: 0; }
+        .owx-sh-actions .btn { white-space: nowrap; }
+        .stats-reset-btn { flex-shrink: 0; }
 
         .stats-reset-btn:hover,
         .stats-reset-btn:focus {
@@ -554,7 +647,7 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
         }
     </style>
 </head>
-<body>
+<body{% if not right_sidebar %} class="owx-no-right-sidebar"{% endif %}>
     <!-- Navigation Bar -->
     <nav class="navbar navbar-dark">
         <div class="container-fluid">
@@ -562,6 +655,10 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
                 <span class="openwx-open">Open</span><span class="openwx-wx">WX</span> <span class="openwx-sdr"><i class="bi bi-radar"></i></span> <span class="openwx-open">SDR</span>
             </span>
             <div class="d-flex align-items-center gap-3">
+                <button class="btn btn-sm btn-outline-info owx-sondeview-btn" type="button" id="sondeviewBtn"
+                        onclick="owxSondeSidebar.toggle(); return false;" title="Show / hide the Sondeview sidebar">
+                    <i class="bi bi-list-ul"></i> Sondeview
+                </button>
                 <div class="dropdown">
                     <button class="btn btn-sm btn-outline-secondary dropdown-toggle menu-btn-green" type="button" id="menuDropdown" data-bs-toggle="dropdown" aria-expanded="false">
                         <i class="bi bi-gear"></i> Menu
@@ -579,15 +676,17 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
                         <i class="bi bi-gear-wide-connected"></i> System
                     </button>
                     <ul class="dropdown-menu dropdown-menu-end" aria-labelledby="systemDropdown">
-                        <li><a class="dropdown-item" href="/dashboard"><i class="bi bi-speedometer2"></i> System Dashboard</a></li>
+{% if not right_sidebar %}                        <li><a class="dropdown-item" href="#" onclick="owxToggleHealthPanel(); return false;"><i class="bi bi-heart-pulse"></i> System Health</a></li>
+{% endif %}                        <li><a class="dropdown-item" href="/dashboard"><i class="bi bi-speedometer2"></i> System Dashboard</a></li>
                         <li><hr class="dropdown-divider"></li>
                         <li><a class="dropdown-item{% if not enable_config %} disabled{% endif %}" href="#"{% if enable_config %} onclick="showConfigurationModal(); return false;"{% endif %}><i class="bi bi-sliders"></i> Configuration</a></li>
+                        <li><a class="dropdown-item{% if not enable_config %} disabled{% endif %}" href="#"{% if enable_config %} onclick="showConfigRawModal(); return false;"{% endif %}><i class="bi bi-file-earmark-code"></i> Edit config.yaml</a></li>
                         <li><a class="dropdown-item" href="#" onclick="showDecoderSettingsModal(); return false;"><i class="bi bi-usb-plug"></i> Receiver</a></li>
-                        <li><a class="dropdown-item" href="#" onclick="showLogfilesModal(); return false;"><i class="bi bi-file-text"></i> Logfile</a></li>
+                        <li><a class="dropdown-item" href="#" onclick="showLogfilesModal(); return false;"><i class="bi bi-file-text"></i> Logfile</a></li>                        
                         <li><a class="dropdown-item" href="#" onclick="showServiceStatusModal(); return false;"><i class="bi bi-hdd-network"></i> Service</a></li>
-                        <li><a class="dropdown-item" href="#" onclick="showSystemConfigModal(); return false;"><i class="bi bi-clipboard2-check"></i> Setup status</a></li>
                     </ul>
                 </div>
+                <span id="owxEventsAnchor"></span>
                 <button class="btn btn-sm btn-outline-secondary about-btn-orange" onclick="showAboutModal(); return false;">
                     <i class="bi bi-info-circle"></i> About
                 </button>
@@ -600,15 +699,35 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
     
     <!-- Main Container -->
     <div class="main-container">
+        <!-- 2.0.17.002 Sondeview sidebar (static/js/sonde-sidebar.js), slides in from the left -->
+        <aside class="owx-sb{% if not left_sidebar %} owx-sb-hidden{% endif %}" id="owxSondeSidebar">
+            <div class="owx-sb-inner">
+                <div class="owx-sb-top">
+                    <div class="owx-sb-title">
+                        <span>Sondes <span class="owx-sb-count" id="owxSbCount">0</span></span>
+                        <button class="owx-sb-tbtn" id="owxSbSort" type="button" onclick="owxSondeSidebar.toggleSort(); return false;" title="Sort: list order"><i class="bi bi-sort-down"></i></button>
+                        <button class="owx-sb-tbtn" type="button" onclick="testStatisticsModal(); return false;" title="Sonde Statistics"><i class="bi bi-graph-up"></i></button>
+                        <button class="owx-sb-tbtn" type="button" onclick="owxSondeSidebar.toggle(false); return false;" title="Hide sidebar"><i class="bi bi-chevron-left"></i></button>
+                    </div>
+                    <div class="owx-sb-filterbox">
+                        <input type="text" id="owxSbFilter" placeholder="Filter by serial, type or frequency" autocomplete="off">
+                    </div>
+                </div>
+                <div class="owx-sb-list" id="owxSbList"></div>
+            </div>
+        </aside>
+
         <!-- Map -->
         <div id="map"></div>
         
         <!-- Sidebar -->
         <div class="sidebar">
-            <!-- Statistics Section -->
-            <div class="section-header d-flex justify-content-between align-items-center">
-                <span><i class="bi bi-graph-up"></i> System Statistics</span>
-                <div>
+            <div class="owx-rs-panel" id="owxStatsPanel">
+<!-- Statistics Section (header + first two tiles stay on top) -->
+            <div class="sidebar-sticky-top" id="sidebarStickyTop">
+            <div class="section-header d-flex justify-content-between align-items-center owx-sh-row">
+                <span class="owx-sh-title"><i class="bi bi-graph-up"></i> System Statistics</span>
+                <div class="owx-sh-actions">
                     <button class="btn btn-sm btn-outline-info me-2" onclick="showRxStatistics()" style="font-size: 11px; padding: 2px 8px;" title="Show receiver statistics from activity log">
                         <i class="bi bi-graph-up"></i> RX Statistics
                     </button>
@@ -624,7 +743,7 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
                     </button>
                 </div>
             </div>
-            <div class="stats-grid">
+            <div class="stats-grid stats-grid-top">
                 <div class="stat-card" style="position: relative;">
                     <div class="stat-value" id="activeSondesCount">0</div>
                     <div class="stat-label" id="activeStatsLabel">Active Sondes</div>
@@ -659,6 +778,9 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
                         </ul>
                     </div>
                 </div>
+            </div>
+            </div>
+            <div class="stats-grid stats-grid-more">
                 <div class="stat-card" id="freqCard">
                     <div class="stat-value small-font" id="activeFrequencies">-</div>
                     <div class="stat-label">Frequencies</div>
@@ -685,37 +807,16 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
                 </div>
             </div>
             
-            <!-- Active Sondes Section -->
+            </div>
+            <!-- 2.0.17.002: Active / Inactive Radiosondes moved to the left Sondeview sidebar -->
+
+            <!-- Health Check Section (2.0.17.004: own panel below the statistics overlay without right sidebar) -->
+            <div class="owx-rs-panel" id="owxHealthPanel">
             <div class="section-header d-flex justify-content-between align-items-center">
-                <span><i class="bi bi-broadcast"></i> Active Radiosondes</span>
-                <button class="btn btn-sm btn-outline-info" onclick="testStatisticsModal()" style="font-size: 11px; padding: 2px 8px;">
-                    <i class="bi bi-graph-up"></i> Sonde Statistics
-                </button>
+                <span><i class="bi bi-heart-pulse"></i> System Health</span>
+                <button type="button" class="btn-close owx-rs-close" aria-label="Close" title="Close" onclick="owxToggleHealthPanel(false); return false;"></button>
             </div>
-            <div class="sonde-list" id="sondesList">
-                <div class="no-sondes">
-                    <i class="bi bi-search"></i>
-                    <p>No active radiosondes detected</p>
-                    <small>Scanning frequencies...</small>
-                </div>
-            </div>
-            
-            <!-- Inactive Sondes Section -->
-            <div class="section-header" id="inactiveSondesHeader" style="display: none;">
-                <i class="bi bi-archive"></i> Inactive Radiosondes
-            </div>
-            <div class="sonde-list" id="inactiveSondesList" style="display: none;">
-                <div class="no-sondes" style="padding: 20px;">
-                    <i class="bi bi-inbox"></i>
-                    <p style="font-size: 13px; margin: 10px 0 0 0;">No inactive sondes</p>
-                </div>
-            </div>
-            
-            <!-- Health Check Section -->
-            <div class="section-header">
-                <i class="bi bi-heart-pulse"></i> System Health
-            </div>
-            <div class="health-status">
+<div class="health-status">
                 <div class="health-item">
                     <span class="health-label">
                         <span class="status-indicator" id="statusDecoder"></span>
@@ -787,17 +888,22 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
                     </tbody>
                 </table>
             </div>
+            </div>
         </div>
     </div>
-    
+
     <!-- Bootstrap JS -->
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
     
     <!-- RX Statistics Common Functions -->
     <script src="/static/js/rx-statistics-common.js?v={{ static_js_v }}"></script>
+    <script src="/static/js/events-panel.js?v={{ static_js_v }}"></script>
     
     <!-- Leaflet JS -->
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <!-- 2.0.17.002 Sondeview sidebar + sonde popups (config.yaml webui.left_sidebar / right_sidebar) -->
+    <script>window.OWX_SIDEBAR = {left: {{ 'true' if left_sidebar else 'false' }}, callsign: {{ callsign|tojson }}, zoom: 12};</script>
+    <script src="/static/js/sonde-sidebar.js?v={{ static_js_v }}"></script>
     <!-- Leaflet.heat for the gateway "heatmap" of last sonde positions -->
     <script src="https://unpkg.com/leaflet.heat@0.2.0/dist/leaflet-heat.js"></script>
     
@@ -821,7 +927,7 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
             const s = String(t).toUpperCase();
             if (s.startsWith('RS41')) return 'RS41';
             if (s.startsWith('RS92')) return 'RS92';
-            if (s.startsWith('DFM')) return 'DFM';
+            if (s.startsWith('DFM') || s.startsWith('PS15') || s.startsWith('PS-15')) return 'DFM';
             if (s.startsWith('M20')) return 'M20';
             if (s.startsWith('M10')) return 'M10';
             if (s.startsWith('IMET') || s.startsWith('W')) return 'iMet';
@@ -954,14 +1060,15 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
                 const t = s.last_seen ? s.last_seen.slice(11, 19) + 'Z' : '';
                 // distance_km is the height-aware 3D slant range from the gateway.
                 const dist = (s.distance_km != null) ? s.distance_km.toFixed(1) + ' km' : '';
-                const elev = (s.elevation_deg != null) ? 'el ' + s.elevation_deg.toFixed(1) + '°' : '';
+                const elev = (s.elevation_deg != null) ? 'el ' + s.elevation_deg.toFixed(0) + '°' : '';
                 const course = (s.azimuth_deg != null)
                     ? Math.round(s.azimuth_deg) + '° ' + cardinal(s.azimuth_deg) : '';
                 const alt = (s.alt != null) ? Math.round(s.alt) + ' m' : '';
                 const batt = (s.battery != null) ? s.battery.toFixed(2) + ' V' : '';
                 // Order: time first, then distance, elevation, course, alt, battery.
                 const meta = [t, dist, elev, course, alt, batt].filter(Boolean).join(' · ');
-                const label = escapeHtml(s.type ? (s.type + ' ' + s.serial) : s.serial);
+                const freq = (s.frequency != null) ? s.frequency.toFixed(3) + ' MHz' : '';
+                const label = escapeHtml([freq, s.serial, s.type].filter(Boolean).join(' - '));
                 const fn = (s.filename || '').replace(/'/g, '');
                 const serial = (s.serial || '').replace(/'/g, '');
                 return `<div style="padding:2px 0;border-bottom:1px solid #f2f2f2;">
@@ -1093,10 +1200,7 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
             if (dist <= 50) return '#e6b400';
             if (dist <= 100) return '#f46d00';
             if (dist <= 150) return '#d7191c';
-            if (dist <= 200) return '#b5179e';
-            if (dist <= 250) return '#7209b7';
-            if (dist <= 300) return '#3a0ca3';
-            return '#1a0a52';
+            return '#7b0000';
         }
 
         let sondePathLayer = null;   // polyline + endpoints of a loaded logfile track
@@ -1104,20 +1208,15 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
         // Landing popup, styled like the live-sonde popup (createPopupContent):
         // date/time first (after the id header), distance last.
         function renderLandingPopup(s) {
+            // 2.0.17.002: OpenWX.de card style
             const t = s.timestamp || '';
-            const dt = t ? `${t.slice(0,10)} - ${t.slice(11,19)}Z` : 'N/A';
-            return `
-                <div class="custom-popup">
-                    <div class="popup-header">${escapeHtml(s.type || '')}: ${escapeHtml(s.serial)}</div>
-                    <div class="popup-data">
-                        <div><strong>Date/Time:</strong> ${dt}</div>
-                        <div><strong>Position:</strong> ${s.lat != null ? s.lat.toFixed(5) : 'N/A'}, ${s.lon != null ? s.lon.toFixed(5) : 'N/A'}</div>
-                        <div><strong>Altitude:</strong> ${s.alt != null ? Math.round(s.alt) + ' m' : 'N/A'}</div>
-                        <div><strong>V-vel:</strong> ${s.vvel != null ? s.vvel.toFixed(1) + ' m/s' : 'N/A'}</div>
-                        <div><strong>Frequency:</strong> ${s.frequency != null ? s.frequency.toFixed(3) + ' MHz' : 'N/A'}</div>
-                        <div><strong>Distance:</strong> ${s.distance_km != null ? s.distance_km.toFixed(1) + ' km' : 'N/A'}</div>
-                    </div>
-                </div>`;
+            return owxSondeSidebar.smallPopup(s, 'Landing', t ? owxSondeSidebar.utcTime(t) : '', [
+                ['Frequency', s.frequency != null ? s.frequency.toFixed(3) + ' MHz' : '-', 'broadcast'],
+                ['Altitude', s.alt != null ? Math.round(s.alt) + ' m' : '-', 'arrows-vertical'],
+                ['V-vel', s.vvel != null ? s.vvel.toFixed(1) + ' m/s' : '-', 'graph-down'],
+                ['Distance', s.distance_km != null ? s.distance_km.toFixed(1) + ' km' : '-', 'rulers'],
+                ['Position', (s.lat != null ? s.lat.toFixed(5) : '-') + ' / ' + (s.lon != null ? s.lon.toFixed(5) : '-'), 'geo-alt', true]
+            ]);
         }
 
         function showLandingContextMenu(evt, filename) {
@@ -1156,10 +1255,12 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
                 if (coords.length < 2) { alert('No track positions found in this logfile.'); return; }
                 const group = L.layerGroup();
                 L.polyline(coords, { color: '#0d6efd', weight: 3, opacity: 0.85 }).addTo(group);
-                L.circleMarker(coords[0], { radius:5, color:'#198754', fillColor:'#198754', fillOpacity:0.9, weight:1 })
-                    .bindTooltip('Launch').addTo(group);
-                L.circleMarker(coords[coords.length - 1], { radius:5, color:'#dc3545', fillColor:'#dc3545', fillOpacity:0.9, weight:1 })
-                    .bindTooltip('Landing').addTo(group);
+                // 2.0.17.005: start, burst (red ring) and last position with the card popups
+                const dot = c => L.divIcon({ className: 'owx-burst-icon', iconSize: [12, 12], iconAnchor: [6, 6], popupAnchor: [0, -6],
+                    html: '<div style="width:12px;height:12px;border-radius:50%;border:1px solid ' + c + ';background:' + c + ';opacity:.9"></div>' });
+                const tp = (d.frames || []).filter(f => f.lat != null && f.lon != null).map(f => Object.assign({}, f, { time: f.timestamp }));
+                owxSondeSidebar.trackMarkers(d.serial || logfileSerial(filename), tp, d.sonde_type ? { type: d.sonde_type } : {},
+                    { filename: filename, layer: group, startIcon: dot('#198754'), endIcon: dot('#dc3545') });
                 group.addTo(map);
                 sondePathLayer = group;
                 map.fitBounds(L.latLngBounds(coords).pad(0.1));
@@ -1177,9 +1278,8 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
                 const d = await r.json();
                 clearGatewayLayers();
                 const group = L.layerGroup();
-                // Range rings at 25 / 50 / 100 / 150 / 200 / 250 / 300 km around the station.
-                [{km:25,c:'#1a9641'},{km:50,c:'#e6b400'},{km:100,c:'#f46d00'},{km:150,c:'#d7191c'},
-                 {km:200,c:'#b5179e'},{km:250,c:'#7209b7'},{km:300,c:'#3a0ca3'}].forEach(ring => {
+                // Range rings at 25 / 50 / 100 / 150 km around the station.
+                [{km:25,c:'#1a9641'},{km:50,c:'#e6b400'},{km:100,c:'#f46d00'},{km:150,c:'#d7191c'}].forEach(ring => {
                     L.circle([STATION_LAT, STATION_LON], {
                         radius: ring.km*1000, color: ring.c, weight:2.5, opacity:0.9,
                         fill:false, dashArray:'8 6'
@@ -1190,7 +1290,7 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
                     const col = _ringColor(s.distance_km);
                     const marker = L.circleMarker([s.lat, s.lon], {
                         radius:6, color:col, fillColor:col, fillOpacity:0.85, weight:1 });
-                    marker.bindPopup(renderLandingPopup(s));
+                    marker.bindPopup(renderLandingPopup(s), owxSondeSidebar.popupOptions);
                     // Right-click a landing → show/clear its full logged path.
                     marker.on('contextmenu', (e) => {
                         if (e.originalEvent) e.originalEvent.preventDefault();
@@ -1240,8 +1340,9 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
         const sondePaths = {};
         const inactiveSondeLaunchMarkers = {};  // Track launch markers for inactive sondes
         const inactiveSondeLandingMarkers = {};  // Track landing markers for inactive sondes
+        const inactiveSondeBurstMarkers = {};    // 2.0.17.005 burst markers (red ring) of inactive sondes
         let latestDebugData = [];
-        let currentSdrType = 'rtlsdr';  // Track current SDR type (rtlsdr, flux242, ka9q)
+        let currentSdrType = 'rtlsdr';  // Track current SDR type (rtlsdr, airspy, ka9q)
         let fixedChannelsEnabled = false;
         let activeSondeSerials = [];  // Track active sonde serials for logfile highlighting
         
@@ -1287,6 +1388,13 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
         }
 
         // Toggle Sondes tile between Active Sondes and Total Sondes
+        // 2.0.17.006: 'Active Sondes' while at least one sonde was received within the last
+        // 60 s (as the green 'decoding' marker), otherwise 'Latest Sondes' for the ones kept
+        // on the map; back to 'Active Sondes' as soon as a sonde is received again.
+        let anySondeLive = false;
+        function activeSondesLabel() {
+            return (anySondeLive || !cachedActiveSondes) ? 'Active Sondes' : 'Latest Sondes';
+        }
         function toggleActiveStats(mode) {
             activeStatsMode = mode;
             if (mode === 'total') {
@@ -1294,7 +1402,7 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
                 document.getElementById('activeStatsLabel').textContent = 'Total Sondes';
             } else {
                 document.getElementById('activeSondesCount').textContent = cachedActiveSondes.toLocaleString();
-                document.getElementById('activeStatsLabel').textContent = 'Active Sondes';
+                document.getElementById('activeStatsLabel').textContent = activeSondesLabel();
             }
         }
         
@@ -1316,6 +1424,11 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
                 } else {
                     document.getElementById('activeSondesCount').textContent = cachedActiveSondes.toLocaleString();
                 }
+                anySondeLive = (data.sondes || []).some(s => {
+                    const t = Date.parse(s.reception_time || s.timestamp || '');
+                    return !isNaN(t) && Date.now() - t < 60000;
+                });
+                if (activeStatsMode !== 'total') document.getElementById('activeStatsLabel').textContent = activeSondesLabel();
 
                 // Frames tile: respect Total/Today toggle
                 if (totalStatsMode === 'today') {
@@ -1594,7 +1707,7 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
         // Known base/sub types are shown as-is (with any "-SUFFIX" subtype
         // qualifier like "-SG"/"-SGP" stripped first); anything else is
         // truncated to 5 characters to keep the column narrow.
-        const SDR_TABLE_KNOWN_SONDE_TYPES = ['RS41', 'RS92', 'DFM06', 'DFM09', 'DFM17', 'M10', 'M20'];
+        const SDR_TABLE_KNOWN_SONDE_TYPES = ['RS41', 'RS92', 'DFM06', 'DFM09', 'DFM17', 'PS15', 'M10', 'M20'];
         function formatSondeTypeShort(sondeType) {
             if (!sondeType) return '—';
             const base = String(sondeType).split('-')[0];
@@ -1646,173 +1759,19 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
         }
         
         // Update sondes list
-        // Sonde tile display mode ('standard' or 'extended'), global across tiles.
-        let sondeDisplayMode = 'standard';
         let lastSondesData = [];
-        let _forceSondeRender = false;  // lets setSondeMode bypass the open-menu guard
-        function setSondeMode(mode) {
-            sondeDisplayMode = mode;
-            _forceSondeRender = true;
-            updateSondesList(lastSondesData);
-            _forceSondeRender = false;
-            if (typeof updateInactiveSondesList === 'function') updateInactiveSondesList();
-        }
-
+        // 2.0.17.002: the sonde list is the left Sondeview sidebar (static/js/sonde-sidebar.js);
+        // the old right-hand tiles, their sort button and scroll-collapse code are gone.
+        // 2.0.17.004: System Health + SDR devices as a panel below the statistics overlay
+        // (webui.right_sidebar: false; Menu > System Health, X closes it)
+        window.owxToggleHealthPanel = function owxToggleHealthPanel(show) {
+            const b = document.body;
+            if (show === undefined) show = !b.classList.contains('owx-health-open');
+            b.classList.toggle('owx-health-open', !!show);
+        };
         function updateSondesList(sondes) {
-            const sondesList = document.getElementById('sondesList');
             lastSondesData = sondes || [];
-
-            // The list re-renders every 2 s; if a tile's 3-dot menu is open, skip
-            // this rebuild so the menu doesn't vanish before it can be clicked.
-            // setSondeMode() calls us directly and must always render, so it
-            // temporarily clears the open menu first (see _forceSondeRender).
-            if (!_forceSondeRender && sondesList.querySelector('.dropdown-menu.show')) {
-                return;
-            }
-
-            if (sondes.length === 0) {
-                sondesList.innerHTML = `
-                    <div class="no-sondes">
-                        <i class="bi bi-search"></i>
-                        <p>No active radiosondes detected</p>
-                        <small>Scanning frequencies...</small>
-                    </div>
-                `;
-                return;
-            }
-            
-            sondesList.innerHTML = sondes.map(sonde => renderSondeCard(sonde)).join('');
-        }
-
-        // Shared renderer for both live and inactive (loaded-from-logfile) sonde
-        // tiles. opts.inactive => subdued style, the card opens the logfile view,
-        // and the 3-dot menu gains a Close item (removeInactiveSonde).
-        function renderSondeCard(sonde, opts = {}) {
-                const inactive = !!(opts && opts.inactive);
-                const color = sondeColors[sonde.type] || sondeColors[baseType(sonde.subtype || sonde.type)] || '#6c757d';
-                // Extract clean subtype (e.g., "DFM17" from "0xC:DFM17" or just "DFM17") - prefer subtype when available
-                let typeLabel = sonde.type;
-                if (sonde.subtype && sonde.subtype !== '' && sonde.subtype !== null) {
-                    const cleanSubtype = sonde.subtype.includes(':') ? sonde.subtype.split(':').pop() : sonde.subtype;
-                    typeLabel = cleanSubtype;  // Show only subtype when available
-                }
-
-                // M10 / M20 / any DFM report battery voltage — show it on the
-                // tile's last metric slot instead of SNR (dB).
-                const isBattType = /^(DFM|M10|M20)/i.test(typeLabel) || /^(DFM|M10|M20)/i.test(sonde.type || '');
-                const lastMetric = isBattType
-                    ? `<i class="bi bi-battery-half"></i>
-                            <span class="data-value">${sonde.battery !== undefined && sonde.battery !== null ? sonde.battery.toFixed(2) + ' V' : 'N/A'}</span>`
-                    : `<i class="bi bi-graph-up-arrow"></i>
-                            <span class="data-value">${sonde.snr !== undefined && sonde.snr !== null ? sonde.snr.toFixed(1) + ' dB' : 'N/A'}</span>`;
-
-                // Second-row content depends on the display mode. Standard = alt,
-                // ground speed, SNR/battery. Extended = distance, elevation,
-                // battery (height-aware look angle from this gateway).
-                const look = computeLook(sonde);
-                const stdRow2 = `
-                            <div class="data-item">
-                                <i class="bi bi-geo-alt"></i>
-                                <span class="data-value">${sonde.alt !== undefined && sonde.alt !== null ? Math.round(sonde.alt) + ' m' : 'N/A'}</span>
-                            </div>
-                            <div class="data-item">
-                                <i class="bi bi-speedometer2"></i>
-                                <span class="data-value">${sonde.vel_h !== undefined && sonde.vel_h !== null ? sonde.vel_h.toFixed(1) + ' m/s' : 'N/A'}</span>
-                            </div>
-                            <div class="data-item">
-                                ${lastMetric}
-                            </div>`;
-                const extRow2 = `
-                            <div class="data-item">
-                                <i class="bi bi-rulers"></i>
-                                <span class="data-value">${look && look.distKm != null ? look.distKm.toFixed(1) + ' km' : 'N/A'}</span>
-                            </div>
-                            <div class="data-item">
-                                <i class="bi bi-triangle"></i>
-                                <span class="data-value">${look && look.elevDeg != null ? look.elevDeg.toFixed(1) + '°' : 'N/A'}</span>
-                            </div>
-                            <div class="data-item">
-                                <i class="bi bi-battery-half"></i>
-                                <span class="data-value">${sonde.battery !== undefined && sonde.battery !== null ? sonde.battery.toFixed(2) + ' V' : 'N/A'}</span>
-                            </div>`;
-                const row2 = sondeDisplayMode === 'extended' ? extRow2 : stdRow2;
-
-                // Check if sonde is actively decoding (last frame within 60 seconds)
-                // Use reception_time (system time when received) not timestamp (decoded GPS time from sonde)
-                const checkTime = sonde.reception_time || sonde.timestamp;
-                const isActiveDecoding = !inactive && checkTime &&
-                    (new Date() - new Date(checkTime)) < 60000;
-                const activeClass = isActiveDecoding ? ' active-decode' : '';
-                // No opacity here: opacity<1 creates a stacking context that traps
-                // the 3-dot dropdown behind the next tile (see .sonde-card CSS).
-                const cardStyle = inactive ? ' style="background:#f8f9fa;"' : '';
-                const cardClick = inactive
-                    ? `loadStatsFromLogfile('${sonde.filename || ''}')`
-                    : `focusSonde('${sonde.serial}')`;
-                // Inactive tiles get a Close item in the 3-dot menu (replacing the
-                // old separate × button) that calls the existing removeInactiveSonde.
-                const closeItem = inactive
-                    ? `<li><hr class="dropdown-divider"></li>
-                                        <li><a class="dropdown-item text-danger" href="#" onclick="event.stopPropagation(); removeInactiveSonde('${sonde.serial}'); return false;">
-                                            <i class="bi bi-x-lg"></i> Close
-                                        </a></li>`
-                    : '';
-
-                // Format display for long serial numbers (>10 chars)
-                const isLongSerial = sonde.serial.length > 10;
-                const dashPrefix = isLongSerial ? '' : '&ndash; ';
-                const frameDisplay = sonde.frame !== undefined && sonde.frame !== null ? 
-                    (isLongSerial ? ' - #' + String(sonde.frame).slice(-5) : ' - #' + sonde.frame) : '';
-                
-                return `
-                    <div class="sonde-card${activeClass}"${cardStyle} onclick="${cardClick}">
-                        <div class="sonde-header">
-                            <div style="display:flex; align-items:baseline; gap:4px;">
-                                <span class="sonde-serial">${sonde.serial}</span>
-                                <span style="font-size:0.72em; color:#999; white-space:nowrap;">${dashPrefix}${sonde.timestamp ? new Date(sonde.timestamp).toISOString().slice(11,19) + 'Z' : ''}${frameDisplay}</span>
-                            </div>
-                            <div style="display:flex; align-items:center; gap:8px;">
-                                <button class="btn btn-sm btn-outline-primary sonde-external-link" 
-                                        style="padding:2px 6px; line-height:1;" 
-                                        onclick="openExternalUrl('${sonde.serial}'); event.stopPropagation();" 
-                                        oncontextmenu="showSondeContextMenu(event, '${sonde.serial}'); return false;"
-                                        title="Left-click: Open external site | Right-click: Statistics & Prediction">
-                                    <i class="bi bi-box-arrow-up-right"></i>
-                                </button>
-                                <span class="sonde-type" style="background: ${color}">${typeLabel}</span>
-                                <div class="dropdown" onclick="event.stopPropagation();">
-                                    <button class="btn btn-sm btn-link p-0 text-muted" style="font-size:14px; line-height:1;" type="button" data-bs-toggle="dropdown" aria-expanded="false">
-                                        <i class="bi bi-three-dots-vertical"></i>
-                                    </button>
-                                    <ul class="dropdown-menu dropdown-menu-end" style="min-width:140px;">
-                                        <li><a class="dropdown-item ${sondeDisplayMode === 'standard' ? 'active' : ''}" href="#" onclick="setSondeMode('standard'); return false;">
-                                            <i class="bi bi-list-ul"></i> Standard
-                                        </a></li>
-                                        <li><a class="dropdown-item ${sondeDisplayMode === 'extended' ? 'active' : ''}" href="#" onclick="setSondeMode('extended'); return false;">
-                                            <i class="bi bi-card-list"></i> Extended
-                                        </a></li>
-                                        ${closeItem}
-                                    </ul>
-                                </div>
-                            </div>
-                        </div>
-                        <div class="sonde-data">
-                            <div class="data-item">
-                                <i class="bi bi-broadcast"></i>
-                                <span class="data-value">${sonde.frequency ? sonde.frequency.toFixed(3) + ' MHz' : 'N/A'}</span>
-                            </div>
-                            <div class="data-item">
-                                <i class="bi ${sonde.vel_v !== undefined && sonde.vel_v !== null ? (sonde.vel_v >= 0 ? 'bi-arrow-up' : 'bi-arrow-down') : 'bi-arrow-up-down'}"></i>
-                                <span class="data-value">${sonde.vel_v !== undefined && sonde.vel_v !== null ? sonde.vel_v.toFixed(1) + ' m/s' : 'N/A'}</span>
-                            </div>
-                            <div class="data-item">
-                                <i class="bi bi-reception-4"></i>
-                                <span class="data-value">${sonde.rssi !== undefined && sonde.rssi !== null ? sonde.rssi.toFixed(1) + ' dBm' : 'N/A'}</span>
-                            </div>
-                            ${row2}
-                        </div>
-                    </div>
-                `;
+            if (window.owxSondeSidebar) window.owxSondeSidebar.update(lastSondesData);
         }
 
         // Update map markers
@@ -1863,7 +1822,7 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
                 // Create or update marker
                 if (!sondeMarkers[sonde.serial]) {
                     const marker = L.marker(position, { icon: customIcon }).addTo(map);
-                    marker.bindPopup(createPopupContent(sonde.serial, sonde.type, sonde));
+                    marker.bindPopup(createPopupContent(sonde.serial, sonde.type, sonde), owxSondeSidebar.popupOptions);
                     sondeMarkers[sonde.serial] = marker;
                 } else {
                     sondeMarkers[sonde.serial].setLatLng(position);
@@ -1891,19 +1850,17 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
                                 iconAnchor: [8, 8]
                             });
                             const launchMarker = L.marker(pathCoords[0], { icon: launchIcon }).addTo(map);
-                            const launchPt = sonde.path[0];
-                            const launchAlt = sonde.path_alts ? sonde.path_alts[0] : (sonde.alt ? Math.round(sonde.alt) : null);
-                            const launchFreq = sonde.frequency ? sonde.frequency.toFixed(3) + ' MHz' : 'N/A';
-                            const launchTime = sonde.timestamp ? new Date(sonde.timestamp).toISOString().slice(0, 19).replace('T', ' ') + ' UTC' : 'N/A';
-                            launchMarker.bindPopup(
-                                `<b>First frame</b><br>${sonde.serial}<br>` +
-                                `<small>` +
-                                `Freq: ${launchFreq}<br>` +                                    
-                                `${launchTime}` +
-                                `${launchPt[0].toFixed(5)}, ${launchPt[1].toFixed(5)}<br>` +
-                                `Alt: ${launchAlt !== null ? launchAlt + ' m' : 'N/A'}<br>` +
-                                `</small>`
-                            );
+                            const serial = sonde.serial, p0 = pathCoords[0];
+                            // 2.0.17.005: start popup in the map.openwx.de card design, built when
+                            // opened (LATEST section = newest frame). first_frame is the first
+                            // positioned frame; the sonde's own alt/timestamp are the latest ones.
+                            launchMarker.bindPopup(() => {
+                                const t = owxSondeSidebar.getTrack(serial) || {};
+                                const ff = (t.s && t.s.first_frame) || sonde.first_frame || {};
+                                return owxSondeSidebar.startPopup(serial, {
+                                    lat: ff.lat != null ? ff.lat : p0[0], lon: ff.lon != null ? ff.lon : p0[1],
+                                    alt: ff.alt, time: ff.timestamp, frame: ff.frame, frequency: ff.frequency });
+                            }, owxSondeSidebar.popupOptions);
                             
                             // Store launch marker with sonde
                             if (!sondePaths[sonde.serial + '_launch']) {
@@ -1911,50 +1868,25 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
                             }
                         }
 
-                        // Add pop-marker at burst (ascent-to-descent) point
-                        if (sonde.path_vel_v && sonde.path_vel_v.length === sonde.path.length) {
-                            let negCount = 0;
-                            let popIndex = -1;
-                            for (let i = 0; i < sonde.path_vel_v.length; i++) {
-                                if (sonde.path_vel_v[i] < 0) {
-                                    negCount++;
-                                    if (negCount >= 3) {
-                                        popIndex = i - 2;
-                                        break;
-                                    }
-                                } else {
-                                    negCount = 0;
-                                }
-                            }
-                            if (popIndex > 0 && popIndex < sonde.path.length) {
-                                const popIcon = L.icon({
-                                    iconUrl: '/static/img/pop-marker.png',
-                                    iconSize: [24, 24],
-                                    iconAnchor: [12, 12]
-                                });
-                                const popPt = sonde.path[popIndex];
-                                const popAlt = sonde.path_alts ? sonde.path_alts[popIndex] : null;
-                                const popTime = sonde.path_times ? new Date(sonde.path_times[popIndex]).toISOString().slice(0, 19).replace('T', ' ') + ' UTC' : 'N/A';
-                                const popVel = sonde.path_vel_v[popIndex]?.toFixed(1) + ' m/s';
-                                const popMarker = L.marker([popPt[0], popPt[1]], { icon: popIcon }).addTo(map);
-                                popMarker.bindPopup(
-                                    `<b>Burst/Descent Start</b><br>${sonde.serial}<br>` +
-                                    `<small>` +
-                                    `${popPt[0].toFixed(5)}, ${popPt[1].toFixed(5)}<br>` +
-                                    `Alt: ${popAlt !== null ? popAlt + ' m' : 'N/A'}<br>` +
-                                    `Vel_v: ${popVel}<br>` +
-                                    `Time: ${popTime}` +
-                                    `</small>`
-                                );
-                                // Store pop marker with sonde
-                                if (!sondePaths[sonde.serial + '_pop']) {
-                                    sondePaths[sonde.serial + '_pop'] = popMarker;
-                                }
-                            }
-                        }
                     } else {
                         sondePaths[sonde.serial].setLatLngs(pathCoords);
                     }
+                }
+
+                // 2.0.17.005: track data for the start/burst popups (Track, GPX, LATEST) and
+                // the burst marker (red ring). The burst comes from the server (highest point
+                // once the sonde is 300 m below it) and is checked on every update; before it
+                // was only looked for when the path was created, from fields /api/sondes
+                // never sent, so live tracks had no burst marker.
+                owxSondeSidebar.setTrack(sonde.serial, {s: sonde, pts: (sonde.path || []).map(p => ({lat: p[0], lon: p[1]}))});
+                if (sonde.burst && sonde.burst.lat != null && sonde.burst.lon != null && !sondePaths[sonde.serial + '_pop']) {
+                    const serial = sonde.serial;
+                    const b = {lat: sonde.burst.lat, lon: sonde.burst.lon, alt: sonde.burst.alt,
+                               time: sonde.burst.timestamp, frequency: sonde.burst.frequency};
+                    sondePaths[serial + '_pop'] = L.marker([b.lat, b.lon], {
+                        icon: owxSondeSidebar.burstIcon(), zIndexOffset: 500,
+                        title: serial + ' - Burst ' + Math.round(b.alt) + ' m'
+                    }).addTo(map).bindPopup(() => owxSondeSidebar.burstPopup(serial, b), owxSondeSidebar.popupOptions);
                 }
             });
             
@@ -1969,31 +1901,20 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
             }
         }
         
+        // Burst/kill timer countdown (seconds) as h:mm:ss; null when unknown.
+        // RS41 sends it in calibration row 0x32, 65535 = timer not active.
+        function formatBurstTimer(bt) {
+            if (bt === undefined || bt === null || !isFinite(bt) || bt < 0 || bt >= 65535) return null;
+            const s = Math.round(bt), h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+            return `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
+        }
+
         // Create popup content
+        // 2.0.16.028 order: Frequency first, Heading/Elev in one row, PTU rows
+        // as Pressure, Temperature, Humidity, burst timer last when known.
         function createPopupContent(serial, type, data) {
-            const heading = data.heading !== undefined && data.heading !== null ? data.heading.toFixed(0) : '0';
-            // Prefer subtype when available (e.g., "DFM17" instead of "DFM")
-            let displayType = type;
-            if (data.subtype && data.subtype !== '' && data.subtype !== null) {
-                displayType = data.subtype.includes(':') ? data.subtype.split(':').pop() : data.subtype;
-            }
-            return `
-                <div class="custom-popup">
-                    <div class="popup-header">${displayType}: ${serial}</div>
-                    <div class="popup-data">
-                        <div><strong>Position:</strong> ${data.lat?.toFixed(5)}, ${data.lon?.toFixed(5)}</div>
-                        <div><strong>Altitude:</strong> ${data.alt ? Math.round(data.alt) + ' m' : 'N/A'}</div>
-                        <div><strong>Speed H/V:</strong> ${data.vel_h?.toFixed(1)}/${data.vel_v?.toFixed(1)} m/s</div>
-                        <div><strong>Heading:</strong> ${heading}°</div>
-                        <div><strong>Frequency:</strong> ${data.frequency?.toFixed(3)} MHz</div>
-                        <div><strong>RSSI:</strong> ${data.rssi !== undefined && data.rssi !== null ? data.rssi.toFixed(1) + ' dBm' : 'N/A'}</div>
-                        <div><strong>SNR:</strong> ${data.snr !== undefined && data.snr !== null ? data.snr.toFixed(1) + ' dB' : 'N/A'}</div>
-                        ${data.temp !== undefined && data.temp !== null ? `<div><strong>Temperature:</strong> ${data.temp.toFixed(1)}°C</div>` : ''}
-                        ${data.humidity !== undefined && data.humidity !== null ? `<div><strong>Humidity:</strong> ${data.humidity.toFixed(1)}%</div>` : ''}
-                        ${data.pressure !== undefined && data.pressure !== null ? `<div><strong>Pressure:</strong> ${data.pressure.toFixed(1)} hPa</div>` : ''}
-                    </div>
-                </div>
-            `;
+            // 2.0.17.002: OpenWX.de card style, built in static/js/sonde-sidebar.js (same field order)
+            return owxSondeSidebar.popup(serial, type, data);
         }
         
         // Focus on specific sonde
@@ -2013,13 +1934,19 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
         // Check for sonde query parameter to focus on specific sonde
         const urlParams = new URLSearchParams(window.location.search);
         const sondeParam = urlParams.get('sonde');
-        if (sondeParam) {
+        // 2.0.16.037: the loading modal is defined further down in the page, so it
+        // did not exist yet here; new bootstrap.Modal(null) threw and stopped this
+        // script (no track for /?sonde=SERIAL, no live updates). Now after DOM load.
+        if (sondeParam) document.addEventListener('DOMContentLoaded', () => {
             console.log(`[OPENWXSDR] Sonde parameter detected: ${sondeParam}, will focus after data loads`);
             // Show loading modal
-            const loadingModal = new bootstrap.Modal(document.getElementById('loadingModal'));
-            document.getElementById('loadingModalText').textContent = `Loading radiosonde ${sondeParam}...`;
-            loadingModal.show();
-            window._loadingModal = loadingModal;
+            const modalEl = document.getElementById('loadingModal');
+            if (modalEl) {
+                const loadingModal = bootstrap.Modal.getOrCreateInstance(modalEl);
+                document.getElementById('loadingModalText').textContent = `Loading radiosonde ${sondeParam}...`;
+                loadingModal.show();
+                window._loadingModal = loadingModal;
+            }
             
             // Wait for data to load before focusing
             setTimeout(() => {
@@ -2036,7 +1963,7 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
                     loadSondeFromLogfiles(sondeParam);
                 }
             }, 3000); // Wait 3 seconds for initial data load
-        }
+        });
         
         // Initial updates
         updateData();
@@ -2290,6 +2217,41 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
                 .catch(() => { /* leave placeholder on error */ });
         }
 
+        function showCreditsModal() {
+            const aboutEl = document.getElementById('aboutModal');
+            const about = bootstrap.Modal.getInstance(aboutEl);
+            const open = () => {
+                setCreditsLanguage(localStorage.getItem('aboutLanguage') || 'en');
+                bootstrap.Modal.getOrCreateInstance(document.getElementById('creditsModal')).show();
+            };
+            if (about && aboutEl.classList.contains('show')) {
+                aboutEl.addEventListener('hidden.bs.modal', open, { once: true });
+                about.hide();
+            } else {
+                open();
+            }
+        }
+
+        function showAboutFromCredits() {
+            const el = document.getElementById('creditsModal');
+            el.addEventListener('hidden.bs.modal', () => showAboutModal(), { once: true });
+            bootstrap.Modal.getOrCreateInstance(el).hide();
+        }
+
+        function setCreditsLanguage(lang) {
+            localStorage.setItem('aboutLanguage', lang);
+            const en = lang === 'en';
+            document.getElementById('creditsContentEN').style.display = en ? 'block' : 'none';
+            document.getElementById('creditsContentDE').style.display = en ? 'none' : 'block';
+            document.getElementById('creditsLangEN').classList.toggle('active', en);
+            document.getElementById('creditsLangDE').classList.toggle('active', !en);
+            document.getElementById('creditsModalTitle').textContent = en ? 'Credits' : 'Danksagungen';
+            document.getElementById('creditsCloseBtn').textContent = en ? 'Close' : 'Schließen';
+            document.getElementById('creditsBackBtn').innerHTML = '<i class="bi bi-arrow-left"></i> ' + (en ? 'About' : 'Über');
+            const cb = document.getElementById('aboutCreditsBtn');
+            if (cb) cb.innerHTML = '<i class="bi bi-award"></i> ' + (en ? 'Credits' : 'Danksagungen');
+        }
+
         function setAboutLanguage(lang) {
             // Save preference
             localStorage.setItem('aboutLanguage', lang);
@@ -2309,6 +2271,7 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
                 deBtn.classList.remove('active');
                 titleEl.textContent = 'About OpenWXSDR';
                 closeBtn.textContent = 'Close';
+                const cbEn = document.getElementById('aboutCreditsBtn'); if (cbEn) cbEn.innerHTML = '<i class="bi bi-award"></i> Credits';
             } else {
                 enContent.style.display = 'none';
                 deContent.style.display = 'block';
@@ -2316,6 +2279,7 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
                 deBtn.classList.add('active');
                 titleEl.textContent = 'Über OpenWXSDR';
                 closeBtn.textContent = 'Schließen';
+                const cbDe = document.getElementById('aboutCreditsBtn'); if (cbDe) cbDe.innerHTML = '<i class="bi bi-award"></i> Danksagungen';
             }
         }
 
@@ -2761,7 +2725,7 @@ See http://www.gnu.org/licenses/gpl-2.0.html.
                 }
                 const altMatch = line.match(/Altitude:\s*(-?[\d.]+)\s*m/);
                 if (altMatch) {
-                    currentAlt = parseFloat(altMatch[1]);
+                    currentAlt = parseFloat(altMatch[1]); if (!(currentAlt >= -500 && currentAlt <= 50000)) { currentLat = null; currentLon = null; currentAlt = null; }  // implausible frame
                 }
             }
             // Flush last point
@@ -2845,7 +2809,7 @@ ${trkSegs}
                 }
                 const altMatch = line.match(/Altitude:\s*(-?[\d.]+)\s*m/);
                 if (altMatch) {
-                    currentAlt = parseFloat(altMatch[1]);
+                    currentAlt = parseFloat(altMatch[1]); if (!(currentAlt >= -500 && currentAlt <= 50000)) { currentLat = null; currentLon = null; currentAlt = null; }  // implausible frame
                 }
             }
             // Flush last point
@@ -2865,6 +2829,10 @@ ${trkSegs}
             if (window.historicMarker) {
                 map.removeLayer(window.historicMarker);
             }
+            if (window.historicBurstMarker) {
+                map.removeLayer(window.historicBurstMarker);
+                window.historicBurstMarker = null;
+            }
             if (window.historicLaunchMarker) {
                 map.removeLayer(window.historicLaunchMarker);
             }
@@ -2877,46 +2845,18 @@ ${trkSegs}
                 opacity: 0.8
             }).addTo(map);
             
-            // Create launch marker at the first position
-            const firstPoint = trackpoints[0];
-            const launchMarker = L.marker([firstPoint.lat, firstPoint.lon], {
-                icon: L.icon({
-                    iconUrl: '/static/img/launch-marker-cyan.png',
-                    iconSize: [21, 21],
-                    iconAnchor: [11, 11],
-                    popupAnchor: [0, -11]
-                })
-            }).addTo(map);
-            
-            launchMarker.bindPopup(`
-                <strong>Launch Site</strong><br>
-                ${sondeSerial}<br>
-                <small>
-                ${firstPoint.lat.toFixed(5)}, ${firstPoint.lon.toFixed(5)}<br>
-                Altitude: ${firstPoint.alt ? firstPoint.alt.toFixed(0) + ' m' : 'N/A'}<br>
-                Time: ${firstPoint.time || 'N/A'}
-                </small>
-            `);
-            
-            // Create marker at the last known position
+            // 2.0.17.005: start, burst (red ring) and last position markers with the
+            // map.openwx.de card popups (static/js/sonde-sidebar.js trackMarkers)
             const lastPoint = trackpoints[trackpoints.length - 1];
-            const marker = L.marker([lastPoint.lat, lastPoint.lon], {
-                icon: L.icon({
-                    iconUrl: '/static/img/target-red.png',
-                    iconSize: [21, 21],
-                    iconAnchor: [11, 11],
-                    popupAnchor: [0, -11]
-                })
-            }).addTo(map);
-            
-            marker.bindPopup(`
-                <strong>Historic Track: ${sondeSerial}</strong><br>
-                Last Position: ${lastPoint.lat.toFixed(5)}, ${lastPoint.lon.toFixed(5)}<br>
-                Altitude: ${lastPoint.alt ? lastPoint.alt.toFixed(0) + ' m' : 'N/A'}<br>
-                Time: ${lastPoint.time || 'N/A'}<br>
-                <em>Track from log file</em>
-            `);
-            
+            const logPts = owxSondeSidebar.parseLog(content);
+            const tm = owxSondeSidebar.trackMarkers(sondeSerial, logPts.length ? logPts : trackpoints, {}, {
+                filename: filename,
+                startIcon: L.icon({ iconUrl: '/static/img/launch-marker-cyan.png', iconSize: [21, 21], iconAnchor: [11, 11], popupAnchor: [0, -11] }),
+                endIcon: L.icon({ iconUrl: '/static/img/target-red.png', iconSize: [21, 21], iconAnchor: [11, 11], popupAnchor: [0, -11] })
+            });
+            const launchMarker = tm.start, marker = tm.end;
+            window.historicBurstMarker = tm.burst;
+
             // Store references for cleanup
             window.historicTrackLayer = polyline;
             window.historicLaunchMarker = launchMarker;
@@ -2930,6 +2870,7 @@ ${trkSegs}
                 inactiveSondes.push({
                     serial: sondeSerial,
                     type: 'Historic',
+                    filename: filename,
                     lastPosition: { lat: lastPoint.lat, lon: lastPoint.lon },
                     lastUpdate: lastPoint.time || new Date().toISOString()
                 });
@@ -2954,9 +2895,10 @@ ${trkSegs}
                 const logfiles = data.files || []; // API returns {files: [...]}
                 
                 // Find the latest logfile for this sonde serial
-                const sondeLogfiles = logfiles.filter(f => 
-                    f.startsWith(sondeSerial + '-') && f.endsWith('.log')
-                ).sort().reverse(); // Most recent first
+                // Also 'DFM-<serial>-...' style names (serial given without type prefix)
+                const sondeLogfiles = logfiles.filter(f => f.endsWith('.log') &&
+                    (f.startsWith(sondeSerial + '-') || /^[A-Za-z0-9]+-/.test(f) && f.slice(f.indexOf('-') + 1).startsWith(sondeSerial + '-'))
+                ).sort((x, y) => x.slice(-19).localeCompare(y.slice(-19))).reverse(); // Most recent first (by -YYYYMMDD-HHMMSS.log)
                 
                 if (sondeLogfiles.length === 0) {
                     console.warn(`No logfiles found for sonde ${sondeSerial}`);
@@ -2973,7 +2915,7 @@ ${trkSegs}
                 console.log(`Loading sonde ${sondeSerial} from logfile ${latestLogfile}`);
                 
                 // Fetch and parse the logfile
-                const logResponse = await fetch(`/api/logfile/${latestLogfile}`);
+                const logResponse = await fetch(`/api/logfile/${encodeURIComponent(latestLogfile)}`);
                 const logContent = await logResponse.text();
                 
                 // Parse trackpoints from log format
@@ -3015,7 +2957,7 @@ ${trkSegs}
                     }
                     const altMatch = line.match(/Altitude:\s*(-?[\d.]+)\s*m/);
                     if (altMatch) {
-                        currentAlt = parseFloat(altMatch[1]);
+                        currentAlt = parseFloat(altMatch[1]); if (!(currentAlt >= -500 && currentAlt <= 50000)) { currentLat = null; currentLon = null; currentAlt = null; }  // implausible frame
                     }
                 }
                 // Flush last point
@@ -3040,6 +2982,10 @@ ${trkSegs}
                 if (window.historicMarker) {
                     map.removeLayer(window.historicMarker);
                 }
+                if (window.historicBurstMarker) {
+                    map.removeLayer(window.historicBurstMarker);
+                    window.historicBurstMarker = null;
+                }
                 if (window.historicLaunchMarker) {
                     map.removeLayer(window.historicLaunchMarker);
                 }
@@ -3052,47 +2998,19 @@ ${trkSegs}
                     opacity: 0.8
                 }).addTo(map);
                 
-                // Create launch marker at the first position
-                const firstPoint = trackpoints[0];
-                const launchMarker = L.marker([firstPoint.lat, firstPoint.lon], {
-                    icon: L.icon({
-                        iconUrl: '/static/img/launch-marker-cyan.png',
-                        iconSize: [21, 21],
-                        iconAnchor: [11, 11],
-                        popupAnchor: [0, -11]
-                    })
-                }).addTo(map);
-                
-                launchMarker.bindPopup(`
-                    <strong>Launch Site</strong><br>
-                    ${sondeSerial}<br>
-                    <small>
-                    ${firstPoint.lat.toFixed(5)}, ${firstPoint.lon.toFixed(5)}<br>
-                    Altitude: ${firstPoint.alt ? firstPoint.alt.toFixed(0) + ' m' : 'N/A'}<br>
-                    Time: ${firstPoint.time || 'N/A'}
-                    </small>
-                `);
-                
-                // Create marker at the last known position
+                // 2.0.17.005: start, burst (red ring) and last position markers with the
+                // map.openwx.de card popups (static/js/sonde-sidebar.js trackMarkers)
                 const lastPoint = trackpoints[trackpoints.length - 1];
-                const marker = L.marker([lastPoint.lat, lastPoint.lon], {
-                    icon: L.icon({
-                        iconUrl: '/static/img/target-red.png',
-                        iconSize: [21, 21],
-                        iconAnchor: [11, 11],
-                        popupAnchor: [0, -11]
-                    })
-                }).addTo(map);
-                
-                marker.bindPopup(`
-                    <strong>Historic Track: ${sondeSerial}</strong><br>
-                    Type: ${sondeType}<br>
-                    Last Position: ${lastPoint.lat.toFixed(5)}, ${lastPoint.lon.toFixed(5)}<br>
-                    Altitude: ${lastPoint.alt ? lastPoint.alt.toFixed(0) + ' m' : 'N/A'}<br>
-                    Time: ${lastPoint.time || 'N/A'}<br>
-                    <em>Track from log file ${latestLogfile}</em>
-                `);
-                
+                const logPts = owxSondeSidebar.parseLog(logContent);
+                const tm = owxSondeSidebar.trackMarkers(sondeSerial, logPts.length ? logPts : trackpoints,
+                                                        logPts.some(p => p.type) ? {} : { type: sondeType }, {
+                    filename: latestLogfile,
+                    startIcon: L.icon({ iconUrl: '/static/img/launch-marker-cyan.png', iconSize: [21, 21], iconAnchor: [11, 11], popupAnchor: [0, -11] }),
+                    endIcon: L.icon({ iconUrl: '/static/img/target-red.png', iconSize: [21, 21], iconAnchor: [11, 11], popupAnchor: [0, -11] })
+                });
+                const launchMarker = tm.start, marker = tm.end;
+                window.historicBurstMarker = tm.burst;
+
                 // Store references for cleanup
                 window.historicTrackLayer = polyline;
                 window.historicLaunchMarker = launchMarker;
@@ -3103,6 +3021,7 @@ ${trkSegs}
                     inactiveSondes.push({
                         serial: sondeSerial,
                         type: sondeType,
+                        filename: latestLogfile,
                         lastPosition: { lat: lastPoint.lat, lon: lastPoint.lon },
                         lastUpdate: lastPoint.time || new Date().toISOString()
                     });
@@ -3239,7 +3158,6 @@ ${trkSegs}
                         <label for="sdrType" class="form-label">SDR Type</label>
                         <select class="form-select" id="sdrType">
                             <option value="rtlsdr">RTL-SDR (Built-in)</option>
-                            <option value="flux242">Flux242 (Multi-sonde)</option>
                             <option value="ka9q">KA9Q Radio</option>
                             <option value="airspy" id="airspyOption" style="display:none">Airspy Mini / Airspy 2</option>
                         </select>
@@ -3271,11 +3189,11 @@ ${trkSegs}
                         <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
                     </div>
                 </div>
-                <div class="modal-body">
+                <div class="modal-body py-2">
                     <!-- English Content -->
                     <div id="aboutContentEN" style="display:none;">
-                        <h6 class="mb-3">System Information</h6>
-                        <table class="table table-bordered table-sm mb-4">
+                        <h6 class="mb-2">System Information</h6>
+                        <table class="table table-bordered table-sm mb-2">
                             <tbody>
                                 <tr><th style="width:35%">Application</th><td>OpenWX.de Radiosonde Tracking System (SDR Gateway)</td></tr>
                                 <tr><th>Version</th><td>V{{ version }} (Release)</td></tr>
@@ -3285,11 +3203,10 @@ ${trkSegs}
                             </tbody>
                         </table>
 
-                        <h6 class="mb-2">Description</h6>
-                        <p class="small">OpenWXSDR is a real-time radiosonde reception and decoding system for amateur radio enthusiasts. The system receives radiosonde signals via RTL-SDR hardware and decodes telemetry data in real-time.</p>
+                        <p class="small mb-2">OpenWXSDR is a real-time radiosonde reception and decoding system for amateur radio enthusiasts. The system receives radiosonde signals via RTL-SDR hardware and decodes telemetry data in real-time.</p>
 
-                        <h6 class="mb-2">Key Features</h6>
-                        <ul class="small">
+                        <h6 class="mb-1">Key Features</h6>
+                        <ul class="small mb-2">
                             <li><i class="bi bi-geo-alt text-primary"></i> Real-time radiosonde tracking with live map display</li>
                             <li><i class="bi bi-broadcast text-primary"></i> Support for multiple RTL-SDR devices simultaneously</li>
                             <li><i class="bi bi-wifi text-primary"></i> MQTT and HTTP upload to OpenWX.de</li>
@@ -3297,25 +3214,25 @@ ${trkSegs}
                             <li><i class="bi bi-file-earmark-code text-primary"></i> RS41, RS92, DFM, M10, M20 and other sonde types</li>
                         </ul>
 
-                        <h6 class="mb-2">Copyright &amp; License</h6>
-                        <p class="small"><strong>Copyright &copy; 2025-2026 by DL2MF</strong><br>
+                        <h6 class="mb-1">Copyright &amp; License</h6>
+                        <p class="small mb-2"><span class="d-flex justify-content-between align-items-baseline"><strong>Copyright &copy; 2025-2026 by DL2MF</strong><span class="text-muted"><i class="bi bi-robot"></i> Generated with AI</span></span>
                         This software is distributed under the GNU General Public License v2.0 or later.</p>
 
-                        <h6 class="mb-2">Contact &amp; Support</h6>
+                        <h6 class="mb-1">Contact &amp; Support</h6>
                         <p class="small mb-0">
                             <i class="bi bi-envelope"></i> E-Mail: <a href="mailto:dl2mf@darc.de">dl2mf@darc.de</a><br>
                             <i class="bi bi-globe"></i> Website: <a href="https://openwx.de" target="_blank">openwx.de</a>
                         </p>
 
-                        <div class="alert alert-danger border-0 mt-3 mb-0 py-2 small text-center" style="background: rgba(220,53,69,0.08);">
+                        <div class="alert alert-danger border-0 mt-2 mb-0 py-1 small text-center" style="background: rgba(220,53,69,0.08);">
                             <i class="bi bi-heart-fill text-danger"></i> Made with love for the amateur radio community
                         </div>
                     </div>
 
                     <!-- German Content -->
                     <div id="aboutContentDE" style="display:none;">
-                        <h6 class="mb-3">Systeminformationen</h6>
-                        <table class="table table-bordered table-sm mb-4">
+                        <h6 class="mb-2">Systeminformationen</h6>
+                        <table class="table table-bordered table-sm mb-2">
                             <tbody>
                                 <tr><th style="width:35%">Anwendung</th><td>OpenWX.de Radiosonden-Tracking-System (SDR Gateway)</td></tr>
                                 <tr><th>Version</th><td>V{{ version }} (Release)</td></tr>
@@ -3325,11 +3242,10 @@ ${trkSegs}
                             </tbody>
                         </table>
 
-                        <h6 class="mb-2">Beschreibung</h6>
-                        <p class="small">OpenWXSDR ist ein Echtzeit-Radiosonden-Empfangs- und Dekodiersystem f&uuml;r Amateurfunk-Enthusiasten. Das System empf&auml;ngt Radiosondensignale &uuml;ber RTL-SDR-Hardware und dekodiert die Telemetriedaten in Echtzeit.</p>
+                        <p class="small mb-2">OpenWXSDR ist ein Echtzeit-Radiosonden-Empfangs- und Dekodiersystem f&uuml;r Amateurfunk-Enthusiasten. Das System empf&auml;ngt Radiosondensignale &uuml;ber RTL-SDR-Hardware und dekodiert die Telemetriedaten in Echtzeit.</p>
 
-                        <h6 class="mb-2">Hauptmerkmale</h6>
-                        <ul class="small">
+                        <h6 class="mb-1">Hauptmerkmale</h6>
+                        <ul class="small mb-2">
                             <li><i class="bi bi-geo-alt text-primary"></i> Echtzeit-Radiosonden-Tracking mit Live-Kartenanzeige</li>
                             <li><i class="bi bi-broadcast text-primary"></i> Unterst&uuml;tzung mehrerer RTL-SDR-Ger&auml;te gleichzeitig</li>
                             <li><i class="bi bi-wifi text-primary"></i> MQTT- und HTTP-Upload zu OpenWX.de</li>
@@ -3337,23 +3253,115 @@ ${trkSegs}
                             <li><i class="bi bi-file-earmark-code text-primary"></i> RS41, RS92, DFM, M10, M20 und weitere Sondentypen</li>
                         </ul>
 
-                        <h6 class="mb-2">Copyright &amp; Lizenz</h6>
-                        <p class="small"><strong>Copyright &copy; 2025-2026 by DL2MF</strong><br>
+                        <h6 class="mb-1">Copyright &amp; Lizenz</h6>
+                        <p class="small mb-2"><span class="d-flex justify-content-between align-items-baseline"><strong>Copyright &copy; 2025-2026 by DL2MF</strong><span class="text-muted"><i class="bi bi-robot"></i> Mit KI erstellt</span></span>
                         Diese Software wird unter der GNU General Public License v2.0 oder sp&auml;ter vertrieben.</p>
 
-                        <h6 class="mb-2">Kontakt &amp; Support</h6>
+                        <h6 class="mb-1">Kontakt &amp; Support</h6>
                         <p class="small mb-0">
                             <i class="bi bi-envelope"></i> E-Mail: <a href="mailto:dl2mf@darc.de">dl2mf@darc.de</a><br>
                             <i class="bi bi-globe"></i> Website: <a href="https://openwx.de" target="_blank">openwx.de</a>
                         </p>
 
-                        <div class="alert alert-danger border-0 mt-3 mb-0 py-2 small text-center" style="background: rgba(220,53,69,0.08);">
+                        <div class="alert alert-danger border-0 mt-2 mb-0 py-1 small text-center" style="background: rgba(220,53,69,0.08);">
                             <i class="bi bi-heart-fill text-danger"></i> Mit Liebe f&uuml;r die Amateurfunk-Community erstellt
                         </div>
                     </div>
                 </div>
-                <div class="modal-footer">
-                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal" id="aboutCloseBtn">Close</button>
+                <div class="modal-footer py-2 d-flex justify-content-between">
+                    <button type="button" class="btn btn-outline-secondary btn-sm" id="aboutCreditsBtn" onclick="showCreditsModal()"><i class="bi bi-award"></i> Credits</button>
+                    <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal" id="aboutCloseBtn">Close</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Credits Modal -->
+    <div class="modal fade" id="creditsModal" tabindex="-1">
+        <div class="modal-dialog modal-lg modal-dialog-scrollable">
+            <div class="modal-content">
+                <div class="modal-header py-2">
+                    <h5 class="modal-title">
+                        <i class="bi bi-award"></i>
+                        <span id="creditsModalTitle">Credits</span>
+                    </h5>
+                    <div class="d-flex align-items-center ms-auto">
+                        <div class="btn-group btn-group-sm me-2">
+                            <button type="button" class="btn btn-outline-secondary" id="creditsLangEN" onclick="setCreditsLanguage('en')">EN</button>
+                            <button type="button" class="btn btn-outline-secondary" id="creditsLangDE" onclick="setCreditsLanguage('de')">DE</button>
+                        </div>
+                        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                    </div>
+                </div>
+                <div class="modal-body py-2">
+                    <div id="creditsContentEN" style="display:none;">
+                        <p class="small mb-2">OpenWXSDR builds on the work of these open source projects and services. Many thanks to their authors and contributors.</p>
+                        <table class="table table-bordered table-sm small mb-0">
+                            <thead class="table-light"><tr><th style="width:30%">Component</th><th>Used for</th><th style="width:20%">License</th></tr></thead>
+                            <tbody>
+                                <tr><td><a href="https://github.com/rs1729/RS" target="_blank" rel="noopener">rs1729/RS</a></td><td>Radiosonde decoders, dft_detect, RS92 GPS solver</td><td class="text-nowrap">GPL-3.0</td></tr>
+                                <tr><td><a href="https://github.com/projecthorus/radiosonde_auto_rx" target="_blank" rel="noopener">radiosonde_auto_rx</a></td><td>Decoder build chain, iMet-4 ID scheme, SondeHub formats</td><td class="text-nowrap">GPL-3.0</td></tr>
+                                <tr><td><a href="https://github.com/dl9rdz/rdz_ttgo_sonde" target="_blank" rel="noopener">rdz_ttgo_sonde</a></td><td>RS41, RS92, DFM, M10/M20 decoders (via OpenWXTTGO)</td><td class="text-nowrap">GPL-2.0+</td></tr>
+                                <tr><td><a href="https://github.com/oe5hpm/dxlAPRS" target="_blank" rel="noopener">dxlAPRS (OE5DXL)</a></td><td>Reed-Solomon and geodesy routines</td><td class="text-nowrap">GPL-2.0</td></tr>
+                                <tr><td><a href="https://github.com/quiet/libfec" target="_blank" rel="noopener">Reed-Solomon (Phil Karn, KA9Q)</a></td><td>Reed-Solomon error correction</td><td class="text-nowrap">LGPL-2.1</td></tr>
+                                <tr><td><a href="https://github.com/ka9q/ka9q-radio" target="_blank" rel="noopener">ka9q-radio</a></td><td>Optional multichannel SDR backend</td><td class="text-nowrap">GPL-3.0</td></tr>
+                                <tr><td><a href="https://gitea.osmocom.org/sdr/rtl-sdr" target="_blank" rel="noopener">librtlsdr (osmocom)</a></td><td>RTL-SDR hardware access</td><td class="text-nowrap">GPL-2.0+</td></tr>
+                                <tr><td><a href="https://github.com/airspy/airspyone_host" target="_blank" rel="noopener">libairspy</a></td><td>Airspy hardware access</td><td class="text-nowrap">BSD-3-Clause</td></tr>
+                                <tr><td><a href="https://github.com/pyrtlsdr/pyrtlsdr" target="_blank" rel="noopener">pyrtlsdr</a></td><td>Python RTL-SDR bindings</td><td class="text-nowrap">GPL-3.0</td></tr>
+                                <tr><td><a href="https://flask.palletsprojects.com" target="_blank" rel="noopener">Flask</a></td><td>Web server and API</td><td class="text-nowrap">BSD-3-Clause</td></tr>
+                                <tr><td><a href="https://github.com/corydolphin/flask-cors" target="_blank" rel="noopener">Flask-CORS</a></td><td>Cross-origin API access</td><td class="text-nowrap">MIT</td></tr>
+                                <tr><td><a href="https://requests.readthedocs.io" target="_blank" rel="noopener">Requests</a></td><td>HTTP uploads (OpenWX.de, SondeHub)</td><td class="text-nowrap">Apache-2.0</td></tr>
+                                <tr><td><a href="https://github.com/eclipse-paho/paho.mqtt.python" target="_blank" rel="noopener">paho-mqtt (Eclipse)</a></td><td>MQTT upload</td><td class="text-nowrap">EPL-2.0 / EDL-1.0</td></tr>
+                                <tr><td><a href="https://numpy.org" target="_blank" rel="noopener">NumPy</a></td><td>Signal processing</td><td class="text-nowrap">BSD-3-Clause</td></tr>
+                                <tr><td><a href="https://scipy.org" target="_blank" rel="noopener">SciPy</a></td><td>Filters and spectrum analysis</td><td class="text-nowrap">BSD-3-Clause</td></tr>
+                                <tr><td><a href="https://python-pillow.org" target="_blank" rel="noopener">Pillow</a></td><td>Waterfall and Kindle images</td><td class="text-nowrap">MIT-CMU</td></tr>
+                                <tr><td><a href="https://pyyaml.org" target="_blank" rel="noopener">PyYAML</a></td><td>Configuration files</td><td class="text-nowrap">MIT</td></tr>
+                                <tr><td><a href="https://github.com/giampaolo/psutil" target="_blank" rel="noopener">psutil</a></td><td>System health monitoring</td><td class="text-nowrap">BSD-3-Clause</td></tr>
+                                <tr><td><a href="https://github.com/dateutil/dateutil" target="_blank" rel="noopener">python-dateutil / pytz</a></td><td>Time zone handling</td><td class="text-nowrap">Apache-2.0 / BSD, MIT</td></tr>
+                                <tr><td><a href="https://getbootstrap.com" target="_blank" rel="noopener">Bootstrap / Bootstrap Icons</a></td><td>Web UI layout and icons</td><td class="text-nowrap">MIT</td></tr>
+                                <tr><td><a href="https://leafletjs.com" target="_blank" rel="noopener">Leaflet / Leaflet.heat</a></td><td>Interactive map, heatmap</td><td class="text-nowrap">BSD-2-Clause</td></tr>
+                                <tr><td><a href="https://www.chartjs.org" target="_blank" rel="noopener">Chart.js / date-fns adapter</a></td><td>Charts and statistics</td><td class="text-nowrap">MIT</td></tr>
+                                <tr><td><a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a></td><td>Map data</td><td class="text-nowrap">ODbL</td></tr>
+                                <tr><td><a href="https://sondehub.org" target="_blank" rel="noopener">SondeHub</a></td><td>Radiosonde tracking network</td><td class="text-nowrap">Service</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <div id="creditsContentDE" style="display:none;">
+                        <p class="small mb-2">OpenWXSDR baut auf der Arbeit dieser Open-Source-Projekte und Dienste auf. Vielen Dank an ihre Autoren und Mitwirkenden.</p>
+                        <table class="table table-bordered table-sm small mb-0">
+                            <thead class="table-light"><tr><th style="width:30%">Komponente</th><th>Verwendung</th><th style="width:20%">Lizenz</th></tr></thead>
+                            <tbody>
+                                <tr><td><a href="https://github.com/rs1729/RS" target="_blank" rel="noopener">rs1729/RS</a></td><td>Radiosonden-Decoder, dft_detect, RS92-GPS-L&ouml;ser</td><td class="text-nowrap">GPL-3.0</td></tr>
+                                <tr><td><a href="https://github.com/projecthorus/radiosonde_auto_rx" target="_blank" rel="noopener">radiosonde_auto_rx</a></td><td>Decoder-Build, iMet-4-ID-Schema, SondeHub-Formate</td><td class="text-nowrap">GPL-3.0</td></tr>
+                                <tr><td><a href="https://github.com/dl9rdz/rdz_ttgo_sonde" target="_blank" rel="noopener">rdz_ttgo_sonde</a></td><td>RS41-, RS92-, DFM-, M10/M20-Decoder (&uuml;ber OpenWXTTGO)</td><td class="text-nowrap">GPL-2.0+</td></tr>
+                                <tr><td><a href="https://github.com/oe5hpm/dxlAPRS" target="_blank" rel="noopener">dxlAPRS (OE5DXL)</a></td><td>Reed-Solomon- und Geod&auml;sie-Routinen</td><td class="text-nowrap">GPL-2.0</td></tr>
+                                <tr><td><a href="https://github.com/quiet/libfec" target="_blank" rel="noopener">Reed-Solomon (Phil Karn, KA9Q)</a></td><td>Reed-Solomon-Fehlerkorrektur</td><td class="text-nowrap">LGPL-2.1</td></tr>
+                                <tr><td><a href="https://github.com/ka9q/ka9q-radio" target="_blank" rel="noopener">ka9q-radio</a></td><td>Optionales Mehrkanal-SDR-Backend</td><td class="text-nowrap">GPL-3.0</td></tr>
+                                <tr><td><a href="https://gitea.osmocom.org/sdr/rtl-sdr" target="_blank" rel="noopener">librtlsdr (osmocom)</a></td><td>RTL-SDR-Hardwarezugriff</td><td class="text-nowrap">GPL-2.0+</td></tr>
+                                <tr><td><a href="https://github.com/airspy/airspyone_host" target="_blank" rel="noopener">libairspy</a></td><td>Airspy-Hardwarezugriff</td><td class="text-nowrap">BSD-3-Clause</td></tr>
+                                <tr><td><a href="https://github.com/pyrtlsdr/pyrtlsdr" target="_blank" rel="noopener">pyrtlsdr</a></td><td>Python-RTL-SDR-Anbindung</td><td class="text-nowrap">GPL-3.0</td></tr>
+                                <tr><td><a href="https://flask.palletsprojects.com" target="_blank" rel="noopener">Flask</a></td><td>Webserver und API</td><td class="text-nowrap">BSD-3-Clause</td></tr>
+                                <tr><td><a href="https://github.com/corydolphin/flask-cors" target="_blank" rel="noopener">Flask-CORS</a></td><td>Cross-Origin-API-Zugriff</td><td class="text-nowrap">MIT</td></tr>
+                                <tr><td><a href="https://requests.readthedocs.io" target="_blank" rel="noopener">Requests</a></td><td>HTTP-Uploads (OpenWX.de, SondeHub)</td><td class="text-nowrap">Apache-2.0</td></tr>
+                                <tr><td><a href="https://github.com/eclipse-paho/paho.mqtt.python" target="_blank" rel="noopener">paho-mqtt (Eclipse)</a></td><td>MQTT-Upload</td><td class="text-nowrap">EPL-2.0 / EDL-1.0</td></tr>
+                                <tr><td><a href="https://numpy.org" target="_blank" rel="noopener">NumPy</a></td><td>Signalverarbeitung</td><td class="text-nowrap">BSD-3-Clause</td></tr>
+                                <tr><td><a href="https://scipy.org" target="_blank" rel="noopener">SciPy</a></td><td>Filter und Spektrumanalyse</td><td class="text-nowrap">BSD-3-Clause</td></tr>
+                                <tr><td><a href="https://python-pillow.org" target="_blank" rel="noopener">Pillow</a></td><td>Wasserfall- und Kindle-Bilder</td><td class="text-nowrap">MIT-CMU</td></tr>
+                                <tr><td><a href="https://pyyaml.org" target="_blank" rel="noopener">PyYAML</a></td><td>Konfigurationsdateien</td><td class="text-nowrap">MIT</td></tr>
+                                <tr><td><a href="https://github.com/giampaolo/psutil" target="_blank" rel="noopener">psutil</a></td><td>System&uuml;berwachung</td><td class="text-nowrap">BSD-3-Clause</td></tr>
+                                <tr><td><a href="https://github.com/dateutil/dateutil" target="_blank" rel="noopener">python-dateutil / pytz</a></td><td>Zeitzonen</td><td class="text-nowrap">Apache-2.0 / BSD, MIT</td></tr>
+                                <tr><td><a href="https://getbootstrap.com" target="_blank" rel="noopener">Bootstrap / Bootstrap Icons</a></td><td>Web-UI-Layout und Icons</td><td class="text-nowrap">MIT</td></tr>
+                                <tr><td><a href="https://leafletjs.com" target="_blank" rel="noopener">Leaflet / Leaflet.heat</a></td><td>Interaktive Karte, Heatmap</td><td class="text-nowrap">BSD-2-Clause</td></tr>
+                                <tr><td><a href="https://www.chartjs.org" target="_blank" rel="noopener">Chart.js / date-fns adapter</a></td><td>Diagramme und Statistiken</td><td class="text-nowrap">MIT</td></tr>
+                                <tr><td><a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a></td><td>Kartendaten</td><td class="text-nowrap">ODbL</td></tr>
+                                <tr><td><a href="https://sondehub.org" target="_blank" rel="noopener">SondeHub</a></td><td>Radiosonden-Tracking-Netzwerk</td><td class="text-nowrap">Service</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+                <div class="modal-footer py-2 d-flex justify-content-between">
+                    <button type="button" class="btn btn-outline-secondary btn-sm" id="creditsBackBtn" onclick="showAboutFromCredits()"><i class="bi bi-arrow-left"></i> About</button>
+                    <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal" id="creditsCloseBtn">Close</button>
                 </div>
             </div>
         </div>
@@ -3440,6 +3448,8 @@ ${trkSegs}
                                 <option value="30">1 month</option>
                                 <option value="60">2 months</option>
                                 <option value="90">3 months</option>
+                                <option value="182">6 months</option>
+                                <option value="365">1 year</option>
                             </select>
                         </div>
                     </div>
@@ -3635,7 +3645,6 @@ ${trkSegs}
                                         <option value="airspy">Airspy</option>
                                         <option value="rtlsdr">RTLSDR</option>
                                         <option value="ka9q">KA9Q</option>
-                                        <option value="flux242">flux242</option>
                                     </select>
                                 </div>
                                 <div class="col-md-6">
@@ -3907,8 +3916,8 @@ ${trkSegs}
                                 <div class="col-md-4">
                                     <label for="airspyDecodeMode" class="form-label fw-semibold">Decode Mode</label>
                                     <select class="form-select" id="airspyDecodeMode">
+                                        <option value="owxrx">owxrx (multi-sonde, recommended)</option>
                                         <option value="legacy">legacy (airspy_rx → sox)</option>
-                                        <option value="channelizer">channelizer (experimental)</option>
                                     </select>
                                 </div>
                                 <div class="col-md-4">
@@ -4069,6 +4078,36 @@ ${trkSegs}
         </div>
     </div>
 
+    <!-- Edit config.yaml Modal (2.0.18.001) -->
+    <div class="modal fade" id="configRawModal" tabindex="-1">
+        <div class="modal-dialog modal-lg" style="max-width: min(95vw, 980px);">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title"><i class="bi bi-file-earmark-code"></i> Edit config.yaml</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body">
+                    <div class="small text-muted mb-2">
+                        <span id="configRawPath">config.yaml</span> &ndash; checked as YAML before saving; the previous file is kept as config.yaml.bak.
+                        Changes take effect after a service restart. The file holds passwords and keys.
+                    </div>
+                    <textarea id="configRawText" class="form-control" spellcheck="false" autocomplete="off" autocapitalize="off"
+                              style="font-family: ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace; font-size: 0.82rem; height: 62vh; white-space: pre; overflow: auto; tab-size: 2;"></textarea>
+                    <div id="configRawStatus" class="small mt-2"></div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                    <button type="button" class="btn btn-primary" onclick="saveConfigRaw(false)">
+                        <i class="bi bi-save"></i> Save
+                    </button>
+                    <button type="button" class="btn btn-warning text-dark" onclick="saveConfigRaw(true)">
+                        <i class="bi bi-arrow-repeat"></i> Save &amp; Restart
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <!-- Service Status Modal -->
     <div class="modal fade" id="serviceStatusModal" tabindex="-1">
         <div class="modal-dialog" style="max-width: min(95vw, 700px);">
@@ -4137,67 +4176,6 @@ ${trkSegs}
                         <button type="button" class="btn btn-outline-info" onclick="showServiceConsoleModal()"><i class="bi bi-terminal"></i> Console</button>
                         <button type="button" class="btn btn-outline-secondary" onclick="refreshServiceStatus()"><i class="bi bi-arrow-clockwise"></i> Refresh</button>
                     </div>
-                </div>
-            </div>
-        </div>
-    </div>
-
-    <!-- System Configuration Modal -->
-    <div class="modal fade" id="systemConfigModal" tabindex="-1">
-        <style>
-            .setup-status-table { font-size: 0.9rem; }
-            .setup-status-table thead .setup-status-head th {
-                font-size: 0.68rem; letter-spacing: 0.06em; text-transform: uppercase;
-                color: #8a94a6; font-weight: 600; border-bottom: 2px solid #e6e9ef; padding-bottom: .4rem;
-            }
-            .setup-status-table td { padding-top: .38rem; padding-bottom: .38rem; }
-            .setup-status-table tbody tr:not(.setup-group-row):hover { background: #f6f8fb; }
-            .setup-group-row td {
-                background: #f1f4f9; font-weight: 700; font-size: 0.72rem; letter-spacing: 0.07em;
-                text-transform: uppercase; color: #55607a; border-top: none;
-                padding: .5rem .55rem .35rem;
-            }
-            .setup-receiver-row td:first-child { text-align: center; }
-            .setup-dot {
-                display: inline-block; width: 13px; height: 13px; border-radius: 50%;
-                box-shadow: 0 0 0 3px rgba(0,0,0,.04); vertical-align: middle;
-            }
-            .setup-dot-green { background: #28a745; }
-            .setup-dot-blue  { background: #0d6efd; }
-            .setup-dot-red   { background: #dc3545; }
-            .setup-dot-grey  { background: #adb5bd; }
-            .setup-badge { font-size: 0.66rem; font-weight: 600; letter-spacing: .03em; }
-            .setup-sonde-chip {
-                font-size: 0.66rem; font-weight: 600; padding: .12rem .4rem; border-radius: 10px;
-                background: #e7f1ff; color: #0d6efd; border: 1px solid #cfe2ff; margin-left: .4rem;
-            }
-        </style>
-        <div class="modal-dialog modal-dialog-centered modal-dialog-scrollable" style="max-width: min(95vw, 840px);">
-            <div class="modal-content">
-                <div class="modal-header">
-                    <h5 class="modal-title"><i class="bi bi-clipboard2-check"></i> Setup status<span id="systemConfigCallsign" style="font-size: 0.8em; font-weight: 400; opacity: 0.85;"></span></h5>
-                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
-                </div>
-                <div class="modal-body pt-2">
-                    <table class="table table-sm align-middle mb-0 setup-status-table" id="systemConfigTable">
-                        <thead>
-                            <tr class="setup-status-head">
-                                <th style="width: 44px;">Status</th>
-                                <th>Setting</th>
-                                <th>Details</th>
-                            </tr>
-                        </thead>
-                        <tbody id="systemConfigBody">
-                            <tr><td colspan="3" class="text-muted">Loading…</td></tr>
-                        </tbody>
-                    </table>
-                </div>
-                <div class="modal-footer justify-content-between align-items-center">
-                    <div class="d-flex align-items-center gap-3 small flex-wrap">
-                        <span id="systemConfigLegend" class="d-flex align-items-center gap-2"></span>
-                        <span class="text-muted" id="systemConfigMeta">-</span>
-                    </div>
-                    <button type="button" class="btn btn-outline-secondary btn-sm" onclick="refreshSystemConfig()"><i class="bi bi-arrow-clockwise"></i> Refresh</button>
                 </div>
             </div>
         </div>
@@ -4535,9 +4513,49 @@ ${trkSegs}
         
         // ---- Expose functions to global scope for inline event handlers ----
         // These functions are called from onclick/oncontextmenu attributes in dynamically generated HTML
+        // 2.0.17.004: remove error boxes of an earlier attempt (they stayed in the modal)
+        function clearStatsErrors() {
+            document.querySelectorAll('#sondeStatisticsModal .alert-danger').forEach(err => err.remove());
+        }
+        // 2.0.17.004: open the statistics modal for a sonde logfile (Sondeview 'Statistics' of a
+        // logfile sonde; before only the data were loaded into the closed modal)
+        window.showLogfileStatistics = function showLogfileStatistics(filename) {
+            if (!filename) return;
+            clearStatsErrors();
+            populateLogfileSelector().then(() => {
+                const sel = document.getElementById('statsLogfileSelector');
+                if (sel) sel.value = filename;
+            });
+            bootstrap.Modal.getOrCreateInstance(document.getElementById('sondeStatisticsModal')).show();
+            loadStatsFromLogfile(filename);
+        };
+        // 2.0.17.004: newest logfile of a serial (sondes no longer in memory, map-only tracks)
+        window.findSondeLogfile = async function findSondeLogfile(serial) {
+            try {
+                const data = await (await fetch('/api/logfiles')).json();
+                const files = (data.files || []).filter(f => f.endsWith('.log') && !f.startsWith('openwxsdr_') &&
+                    (logfileSerial(f) === serial || f.indexOf(serial + '-') === 0 || f.indexOf('-' + serial + '-') > 0));
+                files.sort((a, b) => (parseLogfileName(b).timestamp || 0) - (parseLogfileName(a).timestamp || 0));
+                return files[0] || null;
+            } catch (e) { return null; }
+        };
+        // 2.0.17.004: statistics of any sonde: in-memory history when the service still has it,
+        // otherwise its newest logfile
+        window.openSondeStatistics = async function openSondeStatistics(serial, filename) {
+            if (!filename) {
+                let live = false;
+                try { live = (await fetch(`/api/sonde/${encodeURIComponent(serial)}/history`)).ok; } catch (e) { live = false; }
+                if (live) { contextMenuSondeSerial = serial; showSondeStatistics(); return; }
+                filename = await findSondeLogfile(serial);
+            }
+            if (filename) showLogfileStatistics(filename);
+            else alert('No statistics for ' + serial + ': not in memory and no logfile found');
+        };
+
         window.testStatisticsModal = function testStatisticsModal() {
             console.log('[OPENWXSDR] Show Statistics button clicked');
-            // Populate logfile selector
+            clearStatsErrors();
+// Populate logfile selector
             populateLogfileSelector();
             // Show modal
             const modal = new bootstrap.Modal(document.getElementById('sondeStatisticsModal'));
@@ -5027,33 +5045,24 @@ ${trkSegs}
                     map.removeLayer(inactiveSondeLandingMarkers[currentStatsSonde.serial]);
                 }
                 
-                // Add launch marker at first position
-                if (validFrames.length > 0) {
-                    const firstFrame = validFrames[0];
-                    const launchIcon = L.icon({
-                        iconUrl: '/assets/img/launch-marker.png',
-                        iconSize: [16, 16],
-                        iconAnchor: [8, 8],
-                        popupAnchor: [0, -11]
-                    });
-                    const launchMarker = L.marker([firstFrame.lat, firstFrame.lon], { icon: launchIcon })
-                        .bindPopup(`<strong>Launch:</strong> ${currentStatsSonde.serial}<br>${firstFrame.timestamp}`)
-                        .addTo(map);
-                    inactiveSondeLaunchMarkers[currentStatsSonde.serial] = launchMarker;
+                // 2.0.17.005: start, burst (red ring) and last position markers with the
+                // map.openwx.de card popups (static/js/sonde-sidebar.js trackMarkers)
+                if (inactiveSondeBurstMarkers[currentStatsSonde.serial]) {
+                    map.removeLayer(inactiveSondeBurstMarkers[currentStatsSonde.serial]);
+                    delete inactiveSondeBurstMarkers[currentStatsSonde.serial];
                 }
-                
-                // Add landing/last position marker
                 const lastFrame = validFrames[validFrames.length - 1];
-                const landingIcon = L.icon({
-                    iconUrl: '/assets/img/chute_grey.png',
-                    iconSize: [16, 28],
-                    iconAnchor: [8, 28],                    
-                    popupAnchor: [0, -28]
+                const tm = owxSondeSidebar.trackMarkers(currentStatsSonde.serial,
+                    validFrames.map(f => Object.assign({}, f, { time: f.timestamp })),
+                    { type: currentStatsSonde.type, subtype: currentStatsSonde.subtype,
+                      frequency: currentStatsSonde.frequency || lastFrame.frequency }, {
+                    filename: currentStatsSonde.filename,
+                    startIcon: L.icon({ iconUrl: '/assets/img/launch-marker.png', iconSize: [16, 16], iconAnchor: [8, 8], popupAnchor: [0, -11] }),
+                    endIcon: L.icon({ iconUrl: '/assets/img/chute_grey.png', iconSize: [16, 28], iconAnchor: [8, 28], popupAnchor: [0, -28] })
                 });
-                const landingMarker = L.marker([lastFrame.lat, lastFrame.lon], { icon: landingIcon })
-                    .bindPopup(`<strong>Last Position:</strong> ${currentStatsSonde.serial}<br>${lastFrame.timestamp}<br>Lat/Lon: ${lastFrame.lat.toFixed(5)}, ${lastFrame.lon.toFixed(5)}<br>Alt: ${lastFrame.alt ? Math.round(lastFrame.alt) + ' m' : 'N/A'}`)
-                    .addTo(map);
-                inactiveSondeLandingMarkers[currentStatsSonde.serial] = landingMarker;
+                inactiveSondeLaunchMarkers[currentStatsSonde.serial] = tm.start;
+                inactiveSondeLandingMarkers[currentStatsSonde.serial] = tm.end;
+                if (tm.burst) inactiveSondeBurstMarkers[currentStatsSonde.serial] = tm.burst;
                 
                 // Fit map to path bounds
                 map.fitBounds(path.getBounds().pad(0.1));
@@ -5086,7 +5095,10 @@ ${trkSegs}
                         vel_v: lastFrame.vel_v, vel_h: lastFrame.vel_h,
                         rssi: lastFrame.rssi, snr: lastFrame.snr,
                         battery: lastFrame.battery, sats: lastFrame.sats,
-                        timestamp: lastFrame.timestamp
+                        temp: lastFrame.temp, humidity: lastFrame.humidity, pressure: lastFrame.pressure,
+                        frame: lastFrame.frame, timestamp: lastFrame.timestamp,
+                        first_frame: { timestamp: validFrames[0].timestamp },
+                        profile: window.owxSondeSidebar ? owxSondeSidebar.profileFromFrames(validFrames) : null
                     });
                     updateInactiveSondesList();
                 }
@@ -5099,24 +5111,8 @@ ${trkSegs}
 
         // Update inactive sondes list
         function updateInactiveSondesList() {
-            const list = document.getElementById('inactiveSondesList');
-            const header = document.getElementById('inactiveSondesHeader');
-            
-            if (inactiveSondes.length === 0) {
-                // Hide the entire section when empty
-                list.style.display = 'none';
-                header.style.display = 'none';
-                return;
-            }
-            
-            // Show the section when there are inactive sondes
-            list.style.display = 'block';
-            header.style.display = 'block';
-            
-            // Render inactive (from-logfile) sondes with the SAME tile as live
-            // sondes (full last-record telemetry + Standard/Extended + 3-dot menu
-            // with a Close item), via the shared renderer.
-            list.innerHTML = inactiveSondes.map(sonde => renderSondeCard(sonde, { inactive: true })).join('');
+            // 2.0.17.002: shown in the left Sondeview sidebar below the received sondes
+            if (window.owxSondeSidebar) window.owxSondeSidebar.setInactive(inactiveSondes);
         }
 
         // Remove inactive sonde from list
@@ -5140,6 +5136,10 @@ ${trkSegs}
             if (inactiveSondeLandingMarkers[serial]) {
                 map.removeLayer(inactiveSondeLandingMarkers[serial]);
                 delete inactiveSondeLandingMarkers[serial];
+            }
+            if (inactiveSondeBurstMarkers[serial]) {
+                map.removeLayer(inactiveSondeBurstMarkers[serial]);
+                delete inactiveSondeBurstMarkers[serial];
             }
         }
 
@@ -5328,16 +5328,17 @@ ${trkSegs}
             }
             
             console.log('Creating Bootstrap modal instance');
-            // Show modal first (empty)
-            const modal = new bootstrap.Modal(modalElement, {
+            clearStatsErrors();   // 2.0.17.004
+            // Show modal first (empty); 2.0.17.004: one instance (a second one left a stale backdrop)
+            const modal = bootstrap.Modal.getOrCreateInstance(modalElement, {
                 backdrop: true,
                 keyboard: true,
                 focus: true
             });
             modal.show();
-            
+
             console.log('Modal shown, fetching data for', serial);
-            
+
             // Fetch historical data from in-memory
             try {
                 const response = await fetch(`/api/sonde/${serial}/history`);
@@ -6541,83 +6542,6 @@ ${trkSegs}
             new bootstrap.Modal(document.getElementById('serviceStatusModal')).show();
         }
 
-        // ---- Setup status (system configuration diagnostics) modal ----
-        function systemConfigBadge(status) {
-            const map = {
-                ok:   ['bg-success', 'OK'],
-                warn: ['bg-warning text-dark', 'WARN'],
-                fail: ['bg-danger', 'FAIL'],
-                info: ['bg-secondary', 'INFO']
-            };
-            const [cls, label] = map[status] || map.info;
-            return `<span class="badge setup-badge ${cls}">${label}</span>`;
-        }
-
-        function systemConfigRow(c) {
-            const isReceiver = c.kind === 'receiver';
-            const isChild = /^\s{2}[└•]/.test(c.label || '');
-            // Status cell: big colored dot for receivers, otherwise a text badge.
-            const statusCell = (isReceiver && c.dot)
-                ? `<span class="setup-dot setup-dot-${c.dot}"></span>`
-                : systemConfigBadge(c.status);
-            // Setting cell.
-            let label;
-            if (isChild) {
-                const txt = escapeHtml((c.label || '').replace(/^\s*[└•]\s*/, ''));
-                const lead = isReceiver ? '' : '└ ';
-                const chip = c.sonde ? `<span class="setup-sonde-chip">${escapeHtml(c.sonde)}</span>` : '';
-                label = `<span class="text-muted">&nbsp;&nbsp;${lead}${txt}</span>${chip}`;
-            } else {
-                label = `<strong>${escapeHtml(c.label || '')}</strong>`;
-            }
-            return `<tr class="${isReceiver ? 'setup-receiver-row' : ''}">
-                <td>${statusCell}</td>
-                <td style="white-space:nowrap;">${label}</td>
-                <td class="text-muted small">${escapeHtml(c.detail || '')}</td>
-            </tr>`;
-        }
-
-        async function refreshSystemConfig() {
-            const body = document.getElementById('systemConfigBody');
-            const legend = document.getElementById('systemConfigLegend');
-            const meta = document.getElementById('systemConfigMeta');
-            const callsign = document.getElementById('systemConfigCallsign');
-            body.innerHTML = '<tr><td colspan="3" class="text-muted">Running checks…</td></tr>';
-            try {
-                const res = await fetch('/api/system_config_check');
-                const data = await res.json();
-                if (!data.success) throw new Error(data.error || 'check failed');
-                if (callsign) callsign.textContent = data.station ? ' - ' + data.station : '';
-                const s = data.summary || {};
-                legend.innerHTML =
-                    `${systemConfigBadge('ok')} ${s.ok||0}` +
-                    `${systemConfigBadge('warn')} ${s.warn||0}` +
-                    `${systemConfigBadge('fail')} ${s.fail||0}` +
-                    `<span class="text-muted">of ${s.total||0}</span>`;
-                // Prefer grouped rendering; fall back to a flat list.
-                const groups = (data.groups && data.groups.length)
-                    ? data.groups
-                    : [{ name: null, checks: data.checks || [] }];
-                let html = '';
-                for (const g of groups) {
-                    if (g.name) html += `<tr class="setup-group-row"><td colspan="3">${escapeHtml(g.name)}</td></tr>`;
-                    html += (g.checks || []).map(systemConfigRow).join('');
-                }
-                body.innerHTML = html;
-                meta.textContent = `v${data.version || '?'} · ${data.generated || ''}`;
-            } catch (e) {
-                body.innerHTML = `<tr><td colspan="3" class="text-danger">Error: ${escapeHtml(String(e.message || e))}</td></tr>`;
-                legend.innerHTML = '';
-                meta.textContent = '';
-                if (callsign) callsign.textContent = '';
-            }
-        }
-
-        async function showSystemConfigModal() {
-            new bootstrap.Modal(document.getElementById('systemConfigModal')).show();
-            await refreshSystemConfig();
-        }
-
         async function showServiceConsoleModal() {
             await refreshServiceConsole();
             new bootstrap.Modal(document.getElementById('serviceConsoleModal')).show();
@@ -6715,6 +6639,83 @@ ${trkSegs}
             } catch (e) {
                 console.error('Service control error:', e);
                 alert('Service action failed');
+            }
+        }
+
+        // ---- Edit config.yaml modal (2.0.18.001) ----
+        function _configRawStatus(text, cls) {
+            const el = document.getElementById('configRawStatus');
+            el.className = 'small mt-2 ' + (cls || '');
+            el.textContent = text || '';
+        }
+
+        async function showConfigRawModal() {
+            const ta = document.getElementById('configRawText');
+            ta.value = '';
+            _configRawStatus('Loading...', 'text-muted');
+            new bootstrap.Modal(document.getElementById('configRawModal')).show();
+            try {
+                const r = await fetch('/api/config_raw');
+                const data = await r.json();
+                if (!data.success) {
+                    _configRawStatus('Cannot read config.yaml: ' + (data.error || 'Unknown error'), 'text-danger');
+                    return;
+                }
+                ta.value = data.text;
+                if (data.path) document.getElementById('configRawPath').textContent = data.path;
+                _configRawStatus('', '');
+            } catch (e) {
+                console.error('config.yaml read error:', e);
+                _configRawStatus('Cannot read config.yaml', 'text-danger');
+            }
+        }
+
+        function _configRawSelectLine(line) {
+            const ta = document.getElementById('configRawText');
+            const lines = ta.value.split('\n');
+            let start = 0;
+            for (let i = 0; i < line - 1 && i < lines.length; i++) start += lines[i].length + 1;
+            const end = start + (lines[line - 1] || '').length;
+            ta.focus();
+            ta.setSelectionRange(start, end);
+            const lh = parseFloat(getComputedStyle(ta).lineHeight) || 16;
+            ta.scrollTop = Math.max(0, (line - 5) * lh);
+        }
+
+        async function saveConfigRaw(restart) {
+            const text = document.getElementById('configRawText').value;
+            _configRawStatus('Saving...', 'text-muted');
+            try {
+                const r = await fetch('/api/config_raw', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({ text })
+                });
+                const data = await r.json();
+                if (!data.success) {
+                    _configRawStatus('Not saved: ' + (data.error || 'Unknown error'), 'text-danger');
+                    if (data.line) _configRawSelectLine(data.line);
+                    return;
+                }
+                if (!restart) {
+                    _configRawStatus('Saved (backup config.yaml.bak). Restart the service to apply the changes.', 'text-success');
+                    return;
+                }
+                const rr = await fetch('/api/service_control', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({ action: 'restart' })
+                });
+                const rd = await rr.json();
+                if (!rd.success) {
+                    _configRawStatus('Saved, but the restart failed: ' + (rd.error || 'Unknown error'), 'text-warning');
+                    return;
+                }
+                _configRawStatus('Saved. Service restarting, the page reloads shortly...', 'text-success');
+                setTimeout(() => location.reload(), 5000);
+            } catch (e) {
+                console.error('config.yaml save error:', e);
+                _configRawStatus('Save failed', 'text-danger');
             }
         }
 
@@ -6873,11 +6874,18 @@ ${trkSegs}
                 
                 // Add to waterfall history if enabled
                 if (_waterfallEnabled && spec.freqs_mhz && spec.power_db) {
+                    const fr = spec.freqs_mhz;
+                    const win = spec.window_mhz || [fr[0], fr[fr.length - 1]];
                     _waterfallHistory.push({
                         freqs: spec.freqs_mhz,
                         powers: spec.power_db,
                         timestamp: Date.now(),
-                        noiseFloor: spec.noise_floor || -100
+                        noiseFloor: spec.noise_floor || -100,
+                        // Band sweep: which segment this row shows
+                        segment: spec.sweep ? spec.sweep.segment : null,
+                        segments: spec.sweep ? spec.sweep.segments : null,
+                        fmin: win[0],
+                        fmax: win[1],
                     });
                     
                     // Keep only last N lines
@@ -6902,8 +6910,19 @@ ${trkSegs}
             const thr    = spec.threshold_db;
             const signals = spec.signals || [];
 
-            document.getElementById('spectrumTimestamp').textContent = 'Latest scan: ' + (spec.timestamp || '-');
-            document.getElementById('spectrumNoiseFloor').textContent = floor != null ? floor.toFixed(1) + ' dB' : '-';
+            const sweep = spec.sweep || null;
+            const win = spec.window_mhz || [freqs[0], freqs[freqs.length - 1]];
+            let scanInfo = 'Latest scan: ' + (spec.timestamp || '-');
+            if (sweep) {
+                scanInfo += ` | Band sweep segment ${sweep.segment + 1}/${sweep.segments}: ` +
+                            `${win[0].toFixed(2)}-${win[1].toFixed(2)} MHz`;
+            }
+            document.getElementById('spectrumTimestamp').textContent = scanInfo;
+            // Band sweep: the axis stays on the whole band, so the chart and
+            // the waterfall keep the same margins whichever segment is tuned.
+            const axisMin = sweep ? sweep.low_mhz : win[0];
+            const axisMax = sweep ? sweep.high_mhz : win[1];
+            document.getElementById('spectrumNoiseFloor').textContent = floor != null ? floor.toFixed(1) + ' ' + (spec.power_unit || 'dB') : '-';
             document.getElementById('spectrumThreshold').textContent = thr != null ? ('+' + thr.toFixed(1) + ' dB SNR') : '-';
 
             const ctx = document.getElementById('spectrumChart').getContext('2d');
@@ -7012,6 +7031,8 @@ ${trkSegs}
                     scales: {
                         x: {
                             type: 'linear',
+                            min: axisMin,
+                            max: axisMax,
                             title: { display: true, text: 'Frequency (MHz)', color: '#aaa' },
                             ticks: {
                                 color: '#aaa',
@@ -7021,7 +7042,7 @@ ${trkSegs}
                             grid: { color: 'rgba(255,255,255,0.06)' }
                         },
                         y: {
-                            title: { display: true, text: 'Power (dB, uncalibrated)', color: '#aaa' },
+                            title: { display: true, text: 'Power (' + (spec.power_unit || 'dB') + ', uncalibrated)', color: '#aaa' },
                             ticks: { color: '#aaa' },
                             grid: { color: 'rgba(255,255,255,0.06)' }
                         }
@@ -7093,30 +7114,80 @@ ${trkSegs}
             const drawX = chartArea.left;
             const drawWidth = chartArea.right - chartArea.left;
             
-            // Draw waterfall with newest scans at TOP, scrolling down
+            // Draw waterfall with newest scans at TOP, scrolling down.
+            // Each row is placed by its own frequencies on the chart's axis
+            // and clipped to the chart area, so all rows share its margins.
             const lineHeight = drawHeight / Math.min(_waterfallHistory.length, _waterfallMaxLines);
-            
+            const xOf = f => drawX + ((f - minFreq) / freqRange) * drawWidth;
+
+            ctx.fillStyle = '#111';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(drawX, 0, drawWidth, drawHeight);
+            ctx.clip();
+
             _waterfallHistory.forEach((scan, scanIdx) => {
                 // Reverse index: newest (last in array) at y=0 (top), oldest at bottom
                 const reversedIdx = _waterfallHistory.length - 1 - scanIdx;
                 const y = reversedIdx * lineHeight;
-                
+                const n = scan.freqs.length;
+                const binWidth = n > 1 ? Math.abs(xOf(scan.freqs[1]) - xOf(scan.freqs[0])) : drawWidth;
+
                 scan.powers.forEach((power, freqIdx) => {
                     const freq = scan.freqs[freqIdx];
-                    // Map frequency to chart area coordinates
-                    const x = drawX + ((freq - minFreq) / freqRange) * drawWidth;
-                    
+                    if (freq < minFreq || freq > maxFreq) return;
+                    const x = xOf(freq) - binWidth / 2;
+
                     // Normalize power to 0-1 range
                     const normalizedPower = (power - minPower) / (maxPower - minPower);
-                    
+
                     // Color gradient: blue (weak) -> cyan -> green -> yellow -> red (strong)
-                    const color = powerToColor(normalizedPower);
-                    
-                    ctx.fillStyle = color;
-                    ctx.fillRect(Math.floor(x), Math.floor(y), Math.ceil(drawWidth / scan.powers.length) + 1, Math.ceil(lineHeight) + 1);
+                    ctx.fillStyle = powerToColor(normalizedPower);
+                    ctx.fillRect(Math.floor(x), Math.floor(y), Math.ceil(binWidth) + 1, Math.ceil(lineHeight) + 1);
                 });
             });
-            
+
+            // Band sweep: a line where the SDR stepped to another segment,
+            // labelled with that segment's frequency range.
+            let lastLabelY = -Infinity;
+            ctx.font = '10px monospace';
+            ctx.textBaseline = 'bottom';
+            ctx.textAlign = 'left';
+            for (let scanIdx = _waterfallHistory.length - 1; scanIdx >= 0; scanIdx--) {
+                const scan = _waterfallHistory[scanIdx];
+                if (scan.segment == null) continue;
+                const prev = scanIdx > 0 ? _waterfallHistory[scanIdx - 1] : null;
+                const stepped = !prev || prev.segment !== scan.segment;
+                if (!stepped) continue;
+                const reversedIdx = _waterfallHistory.length - 1 - scanIdx;
+                const yBottom = (reversedIdx + 1) * lineHeight;   // boundary under the first row of the segment
+                if (prev) {
+                    ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+                    ctx.lineWidth = 1;
+                    ctx.setLineDash([4, 3]);
+                    ctx.beginPath();
+                    ctx.moveTo(drawX, Math.round(yBottom) + 0.5);
+                    ctx.lineTo(drawX + drawWidth, Math.round(yBottom) + 0.5);
+                    ctx.stroke();
+                    ctx.setLineDash([]);
+                }
+                // Newest first, top-down: a label that would overlap the
+                // newer one above it is left out (its line stays).
+                const ly = Math.max(yBottom, 13);   // keep the newest label inside the canvas
+                if (ly - lastLabelY < 13) continue;
+                lastLabelY = ly;
+                const label = `${scan.fmin.toFixed(2)}-${scan.fmax.toFixed(2)} MHz` +
+                              (scan.segments ? ` (${scan.segment + 1}/${scan.segments})` : '');
+                const tx = Math.max(drawX + 2, Math.min(xOf(scan.fmin) + 2, drawX + drawWidth - 190));
+                const tw = ctx.measureText(label).width + 6;
+                ctx.fillStyle = 'rgba(0,0,0,0.7)';
+                ctx.fillRect(tx - 3, ly - 13, tw, 12);
+                ctx.fillStyle = '#fff';
+                ctx.fillText(label, tx, ly - 2);
+            }
+            ctx.restore();
+
             // Draw time scale on left axis (hh:mm:ss format, every 5 seconds)
             ctx.fillStyle = 'rgba(200, 200, 200, 0.9)';
             ctx.font = '9px monospace';

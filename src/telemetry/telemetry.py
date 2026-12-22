@@ -33,8 +33,7 @@
 #                    (./data/.install_id) — not derived from any station
 #                    identity, hardware serial, or network identifier.
 #    - version     : OpenWXSDR version string.
-#    - sdr_type    : configured SDR backend ('rtlsdr', 'ka9q', 'airspy',
-#                    'flux242').
+#    - sdr_type    : configured SDR backend ('rtlsdr', 'ka9q', 'airspy').
 #    - hardware    : generic host hardware description (e.g. "Raspberry Pi 4
 #                    Model B Rev 1.4" or "x86_64 (Linux 6.1.0)"), the same
 #                    detection used by the web UI's Service Status modal.
@@ -97,7 +96,7 @@ class InstallPing:
     def _count_rx_devices(config: dict, sdr_type: str) -> int:
         """Number of configured receiver devices — a count only, no serials.
         Only RTL-SDR supports multiple devices (config.sdr.rtlsdr.devices);
-        the other backends (ka9q/flux242/airspy) are single-receiver."""
+        the other backends (ka9q/airspy) are single-receiver."""
         if sdr_type == 'rtlsdr':
             devices = config.get('sdr', {}).get('rtlsdr', {}).get('devices')
             if devices:

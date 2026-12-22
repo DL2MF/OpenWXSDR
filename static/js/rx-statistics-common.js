@@ -220,7 +220,7 @@ async function showRxStatisticsCommon(options) {
         }
     }
 
-    // Time range selector (3/7/14 days, 1/2/3 months) — present in the RX statistics
+    // Time range selector (3/7/14 days, 1/2/3/6 months, 1 year) — present in the RX statistics
     // modal on both index.html and dashboard.html. Falls back to no filter (full
     // history) if the modal doesn't have the selector for some reason.
     const daysSelectEl = document.getElementById('rxStatsDaysSelect');
@@ -233,7 +233,7 @@ async function showRxStatisticsCommon(options) {
         // and poll for progress instead of one opaque blocking fetch, so the loading modal
         // can show real "processing file X/Y" feedback instead of just a spinner.
         console.log('Starting RX statistics job for', currentActivityLogfile, 'days=', days);
-        const startResponse = await fetch(`/api/logfile/${currentActivityLogfile}/rx_statistics/start${daysQuery}`, {
+        const startResponse = await fetch(`/api/logfile/${encodeURIComponent(currentActivityLogfile)}/rx_statistics/start${daysQuery}`, {
             method: 'POST'
         });
         const startData = await startResponse.json();

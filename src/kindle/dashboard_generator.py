@@ -17,7 +17,7 @@ import io
 import time
 from datetime import datetime
 from PIL import Image, ImageDraw, ImageFont
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 import logging
 
 from .. import __version__
@@ -52,6 +52,14 @@ class KindleDashboardGenerator:
         self.version = version
         self._font_cache = {}
         
+    @staticmethod
+    def _num(value, default=0):
+        """Telemetry value as number; None/invalid -> default."""
+        try:
+            return default if value is None else float(value)
+        except (TypeError, ValueError):
+            return default
+
     def _get_font(self, size: int, bold: bool = False, scale: float = 1.0) -> ImageFont.FreeTypeFont:
         """Load font with caching and fallback support.
         
@@ -410,10 +418,10 @@ class KindleDashboardGenerator:
             # Sonde header: serial, type, frequency
             serial = sonde.get('serial', '?')
             sonde_type = sonde.get('type', '?')
-            freq = sonde.get('frequency', 0)
+            freq = self._num(sonde.get('frequency'))
             freq_str = f"{freq/1e6:.3f} MHz" if freq else "?"
-            lat = sonde.get('latitude', 0)
-            lon = sonde.get('longitude', 0)
+            lat = self._num(sonde.get('latitude'))
+            lon = self._num(sonde.get('longitude'))
             lat_dir = 'N' if lat >= 0 else 'S'
             lon_dir = 'E' if lon >= 0 else 'W'
             
@@ -426,10 +434,10 @@ class KindleDashboardGenerator:
             y += int(16 * scale)
             
             # Row 2: Altitude, Heading, Velocity horizontal, Velocity vertical
-            alt = sonde.get('altitude', 0)
-            heading = sonde.get('heading', 0)
-            vel_h = sonde.get('velocity_h', 0)
-            vel_v = sonde.get('velocity_v', 0)
+            alt = self._num(sonde.get('altitude'))
+            heading = self._num(sonde.get('heading'))
+            vel_h = self._num(sonde.get('velocity_h'))
+            vel_v = self._num(sonde.get('velocity_v'))
             col_width = width // 4
             line_h = int(13 * scale)
             
@@ -444,8 +452,8 @@ class KindleDashboardGenerator:
             y += line_h
             
             # Row 3: Battery, Satellites, SNR, RSSI
-            battery = sonde.get('battery', 0)
-            sats = sonde.get('sats', 0)
+            battery = self._num(sonde.get('battery'))
+            sats = int(self._num(sonde.get('sats')))
             snr = sonde.get('snr', 0)
             rssi = sonde.get('rssi', 0)
             
@@ -461,7 +469,7 @@ class KindleDashboardGenerator:
             y += line_h
             
             # Last update time (right-aligned on same line as header)
-            last_update = sonde.get('last_update', time.time())
+            last_update = self._num(sonde.get('last_update'), time.time())
             age_s = int(time.time() - last_update)
             age_str = f"{age_s}s" if age_s < 60 else f"{age_s//60}m"
             age_width = draw.textlength(age_str, font=font_tiny)
@@ -579,10 +587,10 @@ class KindleDashboardGenerator:
             # Row 1: Serial, type, frequency, and position all in one line
             serial = sonde.get('serial', '?')
             sonde_type = sonde.get('type', '?')
-            freq = sonde.get('frequency', 0)
+            freq = self._num(sonde.get('frequency'))
             freq_str = f"{freq/1e6:.3f} MHz" if freq else "?"
-            lat = sonde.get('latitude', 0)
-            lon = sonde.get('longitude', 0)
+            lat = self._num(sonde.get('latitude'))
+            lon = self._num(sonde.get('longitude'))
             lat_dir = 'N' if lat >= 0 else 'S'
             lon_dir = 'E' if lon >= 0 else 'W'
             
@@ -595,12 +603,12 @@ class KindleDashboardGenerator:
             y += int(16 * scale)
             
             # Row 2: Current telemetry values (compact display)
-            alt = sonde.get('altitude', 0)
-            vel_h = sonde.get('velocity_h', 0)
-            vel_v = sonde.get('velocity_v', 0)
-            heading = sonde.get('heading', 0)
-            battery = sonde.get('battery', 0)
-            sats = sonde.get('sats', 0)
+            alt = self._num(sonde.get('altitude'))
+            vel_h = self._num(sonde.get('velocity_h'))
+            vel_v = self._num(sonde.get('velocity_v'))
+            heading = self._num(sonde.get('heading'))
+            battery = self._num(sonde.get('battery'))
+            sats = int(self._num(sonde.get('sats')))
             rssi = sonde.get('rssi', None)
             snr = sonde.get('snr', None)
             
@@ -750,7 +758,7 @@ class KindleDashboardGenerator:
                 y += int(8 * scale)
             
             # Age
-            last_update = sonde.get('last_update', time.time())
+            last_update = self._num(sonde.get('last_update'), time.time())
             age_s = int(time.time() - last_update)
             age_str = f"{age_s}s" if age_s < 60 else f"{age_s//60}m"
             draw.text((margin, y), f"Last Update: {age_str}", font=font_tiny, fill=self.LIGHT_GRAY)

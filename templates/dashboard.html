@@ -145,6 +145,16 @@
             letter-spacing: 0.5px;
         }
         
+        /* Signal Intelligence view (2.0.16.017): /sigint shows only the band
+           waterfall and the detection sections, /dashboard everything else. */
+        body.sigint-view .dash-only { display: none !important; }
+        body:not(.sigint-view) .sigint-only { display: none !important; }
+        /* Frequency links (spectrum popup): link colour as the sonde IDs, not bold, no underline. */
+        a.ss-open, a.ss-open:hover, a.ss-open:focus { color: #3f84dd; text-decoration: none; font-weight: normal; cursor: pointer; }
+        a.ss-open:hover { color: #1d5fb8; }
+        tr.cand-flash > td { animation: candFlash 2.5s ease-out; }
+        @keyframes candFlash { 0% { background: #ffe58a; } 100% { background: transparent; } }
+
         .section-card {
             background: white;
             border-radius: 15px;
@@ -404,6 +414,80 @@
         .badge-dfm { background: #fed7d7; color: #742a2a; }
         .badge-m10 { background: #feebc8; color: #7c2d12; }
         
+        .band-waterfall-controls {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 12px 20px;
+            align-items: center;
+            margin-bottom: 12px;
+        }
+        .band-waterfall-wrap {
+            position: relative;
+            width: 100%;
+            border-radius: 8px;
+            overflow: hidden;
+            background: #0b1020;
+        }
+        .band-waterfall-wrap canvas {
+            display: block;
+            width: 100%;
+            cursor: crosshair;
+        }
+        .band-waterfall-tip {
+            display: none;
+            position: absolute;
+            pointer-events: none;
+            background: rgba(15, 23, 42, 0.92);
+            color: #f1f5f9;
+            font-size: 12px;
+            padding: 4px 8px;
+            border-radius: 4px;
+            white-space: nowrap;
+        }
+        .band-waterfall-range {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            font-size: 14px;
+        }
+        .band-waterfall-range input { width: 130px; }
+        .band-waterfall-menu {
+            display: none;
+            position: absolute;
+            z-index: 20;
+            min-width: 210px;
+            background: #fff;
+            border: 1px solid #cbd5e1;
+            border-radius: 6px;
+            box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+            padding: 4px 0;
+            font-size: 13px;
+        }
+        .band-waterfall-menu .menu-title {
+            padding: 4px 12px;
+            font-weight: 600;
+            color: #334155;
+            border-bottom: 1px solid #e2e8f0;
+            margin-bottom: 2px;
+            white-space: nowrap;
+        }
+        .band-waterfall-menu button {
+            display: block;
+            width: 100%;
+            text-align: left;
+            border: 0;
+            background: none;
+            padding: 5px 12px;
+            color: #0f172a;
+            white-space: nowrap;
+        }
+        .band-waterfall-menu button:hover { background: #e0e7ff; }
+        .band-waterfall-info {
+            font-size: 13px;
+            color: #64748b;
+            margin-top: 8px;
+        }
+
         .update-time {
             text-align: center;
             padding: 15px;
@@ -446,7 +530,7 @@
         }
     </style>
 </head>
-<body>
+<body class="{{ 'sigint-view' if sigint_view else '' }}" data-sigint="{{ '1' if sigint_view else '0' }}">
     <div class="dashboard-container">
         <!-- Header -->
         <div class="dashboard-header">
@@ -455,7 +539,7 @@
                     <h1 class="dashboard-title">
                         <span class="openwx-open">Open</span><span class="openwx-wx">WX</span> <span class="openwx-sdr"><i class="bi bi-radar"></i></span> <span class="openwx-open">SDR</span>
                     </h1>
-                    <p class="dashboard-subtitle">System Dashboard & Monitoring</p>
+                    <p class="dashboard-subtitle">{{ 'Signal Intelligence' if sigint_view else 'System Dashboard & Monitoring' }}</p>
                 </div>
                 <h2 class="text-end" style="color: #667eea; font-weight: 700; margin: 0;" id="stationName">-</h2>
             </div>
@@ -464,9 +548,19 @@
                 <a href="/" class="btn btn-action btn-primary-action">
                     <i class="bi bi-map"></i> Map View
                 </a>
+                {% if sigint_view %}
+                <a href="/dashboard" class="btn btn-action btn-secondary-action">
+                    <i class="bi bi-speedometer2"></i> Dashboard
+                </a>
+                {% endif %}
                 <button class="btn btn-action btn-secondary-action" onclick="showReceiverStatistics()">
                     <i class="bi bi-graph-up-arrow"></i> Receiver Statistics
                 </button>
+                {% if sigint_enable %}
+                <a href="/sigint" class="btn btn-action {{ 'btn-primary-action' if sigint_view else 'btn-secondary-action' }}">
+                    <i class="bi bi-binoculars"></i> Signal Intelligence
+                </a>
+                {% endif %}
                 <button class="btn btn-action btn-secondary-action" onclick="showLogfilesModal()">
                     <i class="bi bi-file-earmark-text"></i> View Logfiles
                 </button>
@@ -480,7 +574,7 @@
         </div>
         
         <!-- Statistics Overview -->
-        <div class="stats-overview">
+        <div class="stats-overview dash-only">
             <div class="stat-card">
                 <div class="stat-icon"><i class="bi bi-broadcast-pin"></i></div>
                 <div class="stat-value" id="totalSondes">-</div>
@@ -504,7 +598,7 @@
         </div>
         
         <!-- SDR Receivers -->
-        <div class="section-card">
+        <div class="section-card dash-only">
             <h2 class="section-title">
                 <i class="bi bi-broadcast section-icon"></i>
                 SDR <span id="sdrReceiversHeaderLabel">Receivers</span>
@@ -519,8 +613,171 @@
             </div>
         </div>
         
+        <!-- 24 h Band Waterfall -->
+        <div class="section-card" id="bandWaterfallCard">
+            <h2 class="section-title">
+                <i class="bi bi-water section-icon"></i>
+                24 h Band Waterfall
+                <span id="bandWaterfallReceivers" style="font-size: 0.85em; font-weight: 600; color: #64748b;"></span>
+            </h2>
+            <div class="band-waterfall-controls">
+                <select id="bandWaterfallDay" class="form-select form-select-sm" style="width: auto;">
+                    <option value="">Last 24 h (rolling)</option>
+                </select>
+                <select id="bandWaterfallLayer" class="form-select form-select-sm" style="width: auto;" title="What the waterfall shows">
+                    <option value="both">Spectrum + sondes</option>
+                    <option value="spectrum">Spectrum</option>
+                    <option value="sondes">Sondes</option>
+                </select>
+                <div class="form-check form-switch m-0">
+                    <input class="form-check-input" type="checkbox" id="bandWaterfallMarkers" checked>
+                    <label class="form-check-label" for="bandWaterfallMarkers">Sonde marker lines</label>
+                </div>
+                <div class="form-check form-switch m-0">
+                    <input class="form-check-input" type="checkbox" id="bandWaterfallFillGaps" checked>
+                    <label class="form-check-label" for="bandWaterfallFillGaps">Hold values in sweep gaps (10 min)</label>
+                </div>
+                <div class="form-check form-switch m-0">
+                    <input class="form-check-input" type="checkbox" id="bandWaterfallTall">
+                    <label class="form-check-label" for="bandWaterfallTall">Expand view</label>
+                </div>
+                <label class="band-waterfall-range m-0" title="Top of the colour scale (white). Higher = darker noise floor, only stronger signals stand out.">
+                    Colour range
+                    <input type="range" id="bandWaterfallRange" min="10" max="60" step="1" value="25">
+                    <b id="bandWaterfallRangeVal">25 dB</b>
+                </label>
+                <div class="form-check form-switch m-0">
+                    <input class="form-check-input" type="checkbox" id="bandWaterfallAutosave">
+                    <label class="form-check-label" for="bandWaterfallAutosave">Auto-save PNG daily (data/waterfall)</label>
+                </div>
+                <button type="button" class="btn btn-sm btn-outline-primary" id="bandWaterfallSavePng">
+                    <i class="bi bi-download"></i> Save PNG
+                </button>
+                <span class="band-waterfall-info m-0" id="bandWaterfallSaveMsg"></span>
+            </div>
+            <div class="band-waterfall-wrap">
+                <canvas id="bandWaterfallCanvas" height="620"></canvas>
+                <div class="band-waterfall-tip" id="bandWaterfallTip"></div>
+                <div class="band-waterfall-menu" id="bandWaterfallMenu"></div>
+            </div>
+            <div class="band-waterfall-info" id="bandWaterfallInfo">Loading...</div>
+        </div>
+
+        <!-- Unidentified sondes / dropsonde candidates -->
+        <div class="section-card sigint-only" id="candidatesCard">
+            <h2 class="section-title">
+                <i class="bi bi-binoculars section-icon"></i>
+                Unidentified Sondes &amp; Dropsonde Candidates
+            </h2>
+            <div class="band-waterfall-controls">
+                <select id="candDays" class="form-select form-select-sm" style="width: auto;">
+                    <option value="1">Last 24 h</option>
+                    <option value="7" selected>Last 7 days</option>
+                    <option value="30">Last 30 days</option>
+                    <option value="0">All</option>
+                </select>
+                <div class="form-check form-switch m-0">
+                    <input class="form-check-input" type="checkbox" id="candAll">
+                    <label class="form-check-label" for="candAll">Show all flights</label>
+                </div>
+                <button type="button" class="btn btn-sm btn-outline-primary" id="candRescan">
+                    <i class="bi bi-arrow-repeat"></i> Re-analyse logs
+                </button>
+                <span class="band-waterfall-info m-0" id="candJob"></span>
+            </div>
+            <div class="table-responsive">
+                <table class="table table-sm table-hover align-middle" style="font-size: 0.85em;">
+                    <thead><tr>
+                        <th>First heard (UTC)</th><th>Serial</th><th>Protocol / variant</th>
+                        <th>First / max alt</th><th>Descent</th><th>Deployment</th>
+                        <th>Indicators</th><th>Confirmation</th>
+                    </tr></thead>
+                    <tbody id="candTable"><tr><td colspan="8">Loading...</td></tr></tbody>
+                </table>
+            </div>
+            <h3 style="font-size: 1.05em; margin-top: 18px;"><i class="bi bi-question-diamond"></i>
+                Unexplained signals <span class="band-waterfall-info m-0" id="sigInfo"></span></h3>
+            <div class="table-responsive">
+                <table class="table table-sm table-hover align-middle" style="font-size: 0.85em;">
+                    <thead><tr>
+                        <th>Last seen (UTC)</th><th>Frequency</th><th>Source</th><th>What</th>
+                        <th>Duration</th><th>Level</th><th>Seen</th>
+                    </tr></thead>
+                    <tbody id="sigTable"><tr><td colspan="7">Loading...</td></tr></tbody>
+                </table>
+            </div>
+            <h3 style="font-size: 1.05em; margin-top: 18px;"><i class="bi bi-record-circle"></i>
+                IQ recordings <span class="band-waterfall-info m-0" id="iqInfo"></span></h3>
+            <div class="band-waterfall-controls">
+                <input type="number" step="0.001" min="400" max="406" class="form-control form-control-sm"
+                       id="iqFreq" placeholder="MHz" style="width: 110px;">
+                <select id="iqSecs" class="form-select form-select-sm" style="width: auto;">
+                    <option value="120">2 min</option>
+                    <option value="300" selected>5 min</option>
+                    <option value="900">15 min</option>
+                </select>
+                <button type="button" class="btn btn-sm btn-outline-danger" id="iqRecord">
+                    <i class="bi bi-record-fill"></i> Record channel
+                </button>
+                <span class="band-waterfall-info m-0" id="iqMsg"></span>
+            </div>
+            <div class="table-responsive">
+                <table class="table table-sm table-hover align-middle" style="font-size: 0.85em;">
+                    <thead><tr>
+                        <th>Start (UTC)</th><th>Frequency</th><th>SDR</th><th>Trigger</th>
+                        <th>Length</th><th>Size</th><th>Decoded</th><th>Files</th><th>Keep</th><th>Replay</th>
+                    </tr></thead>
+                    <tbody id="iqTable"><tr><td colspan="10">Loading...</td></tr></tbody>
+                </table>
+            </div>
+            <div class="band-waterfall-info" id="candHelp">
+                Deployment, protocol and confirmation are judged separately: "possible dropsonde" needs a
+                high first reception with a descent and no ascent plus an independent indicator
+                (aircraft-like motion, level flight, a group of sondes or a release window from
+                <code>data/campaigns.yaml</code>). "Descent only" alone is usually a balloon sonde after burst.
+            </div>
+        </div>
+
+        <!-- SIGINT RX reports (2.0.16.019) -->
+        <div class="section-card sigint-only" id="sigintReportsCard">
+            <h2 class="section-title">
+                <i class="bi bi-journal-text section-icon"></i>
+                RX Reports
+                <span id="srSchedule" style="font-size: 0.75em; font-weight: 600; color: #64748b;"></span>
+            </h2>
+            <div class="band-waterfall-controls">
+                <select id="srInterval" class="form-select form-select-sm" style="width: auto;">
+                    <option value="24">Last 24 h</option>
+                    <option value="48">Last 48 h</option>
+                    <option value="72">Last 72 h</option>
+                    <option value="weekly">Last week</option>
+                    <option value="summary-week">Weekly summary (last 7 days)</option>
+                    <option value="summary-month">Monthly summary (this month so far)</option>
+                </select>
+                <button type="button" class="btn btn-sm btn-outline-primary" id="srGenerate">
+                    <i class="bi bi-file-earmark-richtext"></i> Generate report now
+                </button>
+                <span class="band-waterfall-info m-0" id="srMsg"></span>
+            </div>
+            <div class="table-responsive">
+                <table class="table table-sm table-hover align-middle" style="font-size: 0.85em;">
+                    <thead><tr>
+                        <th>Interval (UTC)</th><th>Type</th><th>Summary</th><th>Sondes</th>
+                        <th>Flagged</th><th>Signals</th><th>Files</th>
+                    </tr></thead>
+                    <tbody id="srTable"><tr><td colspan="7">Loading...</td></tr></tbody>
+                </table>
+            </div>
+            <div class="band-waterfall-info">
+                Automatic reports: <code>sigint_report: true</code> and <code>sigint_report_interval: 24 | 48 | 72 | weekly</code>
+                in config.yaml (written a few minutes after 00:00 UTC; weekly on Monday). <code>sigint_report_summary: true</code>
+                adds a weekly summary on Saturday 00:00 UTC, or a monthly one on the 1st with the weekly
+                interval. Files in <code>data/reports</code>.
+            </div>
+        </div>
+
         <!-- Configuration Details -->
-        <div class="section-card">
+        <div class="section-card dash-only">
             <h2 class="section-title">
                 <i class="bi bi-sliders section-icon"></i>
                 Configuration
@@ -554,7 +811,7 @@
         </div>
         
         <!-- Active Sondes -->
-        <div class="section-card">
+        <div class="section-card dash-only">
             <h2 class="section-title">
                 <i class="bi bi-broadcast-pin section-icon"></i>
                 Decoded Radiosondes
@@ -580,6 +837,17 @@
     
     <!-- RX Statistics Common Functions -->
     <script src="/static/js/rx-statistics-common.js?v={{ static_js_v }}"></script>
+
+    <!-- 24 h band waterfall -->
+    <script src="/static/js/band-waterfall.js?v={{ static_js_v }}"></script>
+
+    <!-- Unidentified sondes / dropsonde candidates -->
+    <script src="/static/js/signal-spectrum.js?v={{ static_js_v }}"></script>
+    <script src="/static/js/candidates-panel.js?v={{ static_js_v }}"></script>
+    <script src="/static/js/sigint-reports.js?v={{ static_js_v }}"></script>
+
+    <!-- Operator events panel (top right) -->
+    <script src="/static/js/events-panel.js?v={{ static_js_v }}"></script>
     
     <script>
         // Auto-refresh interval (30 seconds)
@@ -623,7 +891,10 @@
                 // Check if we need to load historical data (service just started)
                 // Only load once per browser session using sessionStorage
                 const needsHistoricalData = (totalFrames === 0 && totalSondes === 0 && activeSondes === 0);
-                const hasLoadedThisSession = sessionStorage.getItem('dashboardHistoricalDataLoaded') === 'true';
+                // Keyed to the service start (minute), so a service restart loads the logs again
+                const serverStart = String(Math.round((Date.now() / 1000 - (data.uptime_seconds || 0)) / 60));
+                let hasLoadedThisSession = false;
+                try { hasLoadedThisSession = sessionStorage.getItem('dashboardHistoricalDataLoaded') === serverStart; } catch (e) {}
                 
                 // Always update active sondes (can be 0)
                 document.getElementById('totalSondes').textContent = activeSondes;
@@ -646,7 +917,7 @@
                     console.log('[Dashboard] No active data, loading from log files (first time this session)...');
                     await loadHistoricalDataFromLogs();
                     // Mark as loaded for this browser session
-                    sessionStorage.setItem('dashboardHistoricalDataLoaded', 'true');
+                    try { sessionStorage.setItem('dashboardHistoricalDataLoaded', serverStart); } catch (e) {}
                 } else if (needsHistoricalData && hasLoadedThisSession) {
                     console.log('[Dashboard] Historical data already loaded this session, preserving displayed values');
                 }
@@ -721,10 +992,10 @@
                                     <span class="info-label">Gain:</span>
                                     <span class="info-value">${gainInfo}</span>
                                 </div>
-                                ${rx.decoder_mode === 'channelizer' ? `
+                                ${rx.decoder_mode === 'owxrx' ? `
                                 <div class="info-row">
                                     <span class="info-label">Mode:</span>
-                                    <span class="info-value">Channelizer (${Array.isArray(rx.channelizer_active) ? rx.channelizer_active.length : 0}/${rx.channelizer_max || 4} channels)</span>
+                                    <span class="info-value">owxrx (${Array.isArray(rx.active_channels) ? rx.active_channels.length : 0}/${rx.max_channels || 6} sondes)</span>
                                 </div>
                                 ` : ''}
                             </div>
@@ -906,10 +1177,10 @@
                 
                 console.log('Sondes data:', sondes);  // Debug log
                 
-                // If no active sondes but historical data was loaded, preserve the table
-                const hasLoadedThisSession = sessionStorage.getItem('dashboardHistoricalDataLoaded') === 'true';
+                // If no active sondes but a (historical) table is shown, keep it;
+                // otherwise replace the loading spinner
                 if (!sondes || sondes.length === 0) {
-                    if (!hasLoadedThisSession) {
+                    if (!container.querySelector('table')) {
                         container.innerHTML = '<div class="text-center text-muted py-4">No active sondes</div>';
                     }
                     // Otherwise keep the historical sonde table visible
@@ -1054,7 +1325,7 @@
                 
                 // Fetch statistics data
                 console.log('Fetching RX statistics for', currentActivityLogfile);
-                const response = await fetch(`/api/logfile/${currentActivityLogfile}/rx_statistics`);
+                const response = await fetch(`/api/logfile/${encodeURIComponent(currentActivityLogfile)}/rx_statistics`);
                 const data = await response.json();
                 
                 if (!data.success) {
@@ -1379,10 +1650,21 @@
         }
         
         async function loadHistoricalDataFromLogs() {
+            // Signal Intelligence view: no sonde list there, and the static
+            // loading dialog would cover the page (2.0.16.018).
+            if (document.body.dataset.sigint === '1') { return; }
             // Show loading modal
             const loadingModal = new bootstrap.Modal(document.getElementById('loadingDataModal'));
             const modalEl = document.getElementById('loadingDataModal');
+            // hide() while the dialog is still fading in is ignored by Bootstrap
+            // and left the static backdrop over the page: hide once it is shown.
+            const hideLoading = () => {
+                if (loadingShown) { loadingModal.hide(); return; }
+                modalEl.addEventListener('shown.bs.modal', () => loadingModal.hide(), { once: true });
+            };
             
+            let loadingShown = false;
+            modalEl.addEventListener('shown.bs.modal', () => { loadingShown = true; }, { once: true });
             loadingModal.show();
             document.getElementById('loadingDataMessage').textContent = 'Loading historical data from log files...';
             
@@ -1393,7 +1675,7 @@
                 
                 if (!logfilesData.files || logfilesData.files.length === 0) {
                     console.log('[Dashboard] No log files found');
-                    loadingModal.hide();
+                    hideLoading();
                     return;
                 }
                 
@@ -1408,7 +1690,7 @@
                 
                 if (sondeLogs.length === 0) {
                     console.log('[Dashboard] No sonde logs found for today');
-                    loadingModal.hide();
+                    hideLoading();
                     return;
                 }
                 
@@ -1594,9 +1876,7 @@
                 console.error('[Dashboard] Error loading historical data:', error);
             } finally {
                 // Hide loading modal
-                setTimeout(() => {
-                    loadingModal.hide();
-                }, 500);
+                setTimeout(hideLoading, 500);
             }
         }
         
@@ -1761,6 +2041,41 @@
                 .catch(() => { /* leave placeholder on error */ });
         }
 
+        function showCreditsModal() {
+            const aboutEl = document.getElementById('aboutModal');
+            const about = bootstrap.Modal.getInstance(aboutEl);
+            const open = () => {
+                setCreditsLanguage(localStorage.getItem('aboutLanguage') || 'en');
+                bootstrap.Modal.getOrCreateInstance(document.getElementById('creditsModal')).show();
+            };
+            if (about && aboutEl.classList.contains('show')) {
+                aboutEl.addEventListener('hidden.bs.modal', open, { once: true });
+                about.hide();
+            } else {
+                open();
+            }
+        }
+
+        function showAboutFromCredits() {
+            const el = document.getElementById('creditsModal');
+            el.addEventListener('hidden.bs.modal', () => showAboutModal(), { once: true });
+            bootstrap.Modal.getOrCreateInstance(el).hide();
+        }
+
+        function setCreditsLanguage(lang) {
+            localStorage.setItem('aboutLanguage', lang);
+            const en = lang === 'en';
+            document.getElementById('creditsContentEN').style.display = en ? 'block' : 'none';
+            document.getElementById('creditsContentDE').style.display = en ? 'none' : 'block';
+            document.getElementById('creditsLangEN').classList.toggle('active', en);
+            document.getElementById('creditsLangDE').classList.toggle('active', !en);
+            document.getElementById('creditsModalTitle').textContent = en ? 'Credits' : 'Danksagungen';
+            document.getElementById('creditsCloseBtn').textContent = en ? 'Close' : 'Schließen';
+            document.getElementById('creditsBackBtn').innerHTML = '<i class="bi bi-arrow-left"></i> ' + (en ? 'About' : 'Über');
+            const cb = document.getElementById('aboutCreditsBtn');
+            if (cb) cb.innerHTML = '<i class="bi bi-award"></i> ' + (en ? 'Credits' : 'Danksagungen');
+        }
+
         function setAboutLanguage(lang) {
             localStorage.setItem('aboutLanguage', lang);
             
@@ -1778,6 +2093,7 @@
                 deBtn.classList.remove('active');
                 titleEl.textContent = 'About OpenWXSDR';
                 closeBtn.textContent = 'Close';
+                const cbEn = document.getElementById('aboutCreditsBtn'); if (cbEn) cbEn.innerHTML = '<i class="bi bi-award"></i> Credits';
             } else {
                 enContent.style.display = 'none';
                 deContent.style.display = 'block';
@@ -1785,6 +2101,7 @@
                 deBtn.classList.add('active');
                 titleEl.textContent = 'Über OpenWXSDR';
                 closeBtn.textContent = 'Schließen';
+                const cbDe = document.getElementById('aboutCreditsBtn'); if (cbDe) cbDe.innerHTML = '<i class="bi bi-award"></i> Danksagungen';
             }
         }
 
@@ -1844,7 +2161,7 @@
                 const latestLogfile = sondeLogfiles[0];
                 
                 // Fetch logfile content
-                const logResponse = await fetch(`/api/logfile/${latestLogfile}`);
+                const logResponse = await fetch(`/api/logfile/${encodeURIComponent(latestLogfile)}`);
                 const logContent = await logResponse.text();
                 
                 // Display content
@@ -1888,7 +2205,8 @@
                 const response = await fetch(url);
                 
                 if (!response.ok) {
-                    throw new Error(`Failed to generate Kindle view: ${response.statusText}`);
+                    const detail = (await response.text().catch(() => '')).slice(0, 300);
+                    throw new Error(`Failed to generate Kindle view: ${detail || response.statusText}`);
                 }
                 
                 // Create image element
@@ -2067,7 +2385,7 @@
             const signals = spec.signals || [];
 
             document.getElementById('spectrumTimestamp').textContent = 'Latest scan: ' + (spec.timestamp || '-');
-            document.getElementById('spectrumNoiseFloor').textContent = floor != null ? floor.toFixed(1) + ' dB' : '-';
+            document.getElementById('spectrumNoiseFloor').textContent = floor != null ? floor.toFixed(1) + ' ' + (spec.power_unit || 'dB') : '-';
             document.getElementById('spectrumThreshold').textContent = thr != null ? ('+' + thr.toFixed(1) + ' dB SNR') : '-';
 
             const ctx = document.getElementById('spectrumChart').getContext('2d');
@@ -2185,7 +2503,7 @@
                             grid: { color: 'rgba(255,255,255,0.06)' }
                         },
                         y: {
-                            title: { display: true, text: 'Power (dB, uncalibrated)', color: '#aaa' },
+                            title: { display: true, text: 'Power (' + (spec.power_unit || 'dB') + ', uncalibrated)', color: '#aaa' },
                             ticks: { color: '#aaa' },
                             grid: { color: 'rgba(255,255,255,0.06)' }
                         }
@@ -2497,6 +2815,28 @@
     </div>
 
     <!-- About Modal -->
+    <!-- Signal spectrum popup (2.0.16.015): static/js/signal-spectrum.js -->
+    <div class="modal fade" id="signalSpectrumModal" tabindex="-1">
+        <div class="modal-dialog modal-xl modal-dialog-scrollable">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title"><i class="bi bi-soundwave"></i> <span id="ssTitle">Signal</span>
+                        <small class="text-muted ms-2" style="font-size:0.7em;" id="ssSub"></small></h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                </div>
+                <div class="modal-body" style="font-size:0.85em;">
+                    <h6>Live</h6>
+                    <div id="ssLive" class="mb-3"></div>
+                    <h6>Band waterfall</h6>
+                    <div id="ssHistory" class="mb-3"></div>
+                    <h6>IQ recording</h6>
+                    <div id="ssIqPick" class="mb-2"></div>
+                    <div id="ssIq"></div>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <div class="modal fade" id="aboutModal" tabindex="-1">
         <div class="modal-dialog modal-lg">
             <div class="modal-content">
@@ -2513,11 +2853,11 @@
                         <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
                     </div>
                 </div>
-                <div class="modal-body">
+                <div class="modal-body py-2">
                     <!-- English Content -->
                     <div id="aboutContentEN" style="display:none;">
-                        <h6 class="mb-3">System Information</h6>
-                        <table class="table table-bordered table-sm mb-4">
+                        <h6 class="mb-2">System Information</h6>
+                        <table class="table table-bordered table-sm mb-2">
                             <tbody>
                                 <tr><th style="width:35%">Application</th><td>OpenWX.de Radiosonde Tracking System (SDR Gateway)</td></tr>
                                 <tr><th>Version</th><td>V{{ version }} (Release)</td></tr>
@@ -2527,11 +2867,10 @@
                             </tbody>
                         </table>
 
-                        <h6 class="mb-2">Description</h6>
-                        <p class="small">OpenWXSDR is a real-time radiosonde reception and decoding system for amateur radio enthusiasts. The system receives radiosonde signals via RTL-SDR hardware and decodes telemetry data in real-time.</p>
+                        <p class="small mb-2">OpenWXSDR is a real-time radiosonde reception and decoding system for amateur radio enthusiasts. The system receives radiosonde signals via RTL-SDR hardware and decodes telemetry data in real-time.</p>
 
-                        <h6 class="mb-2">Key Features</h6>
-                        <ul class="small">
+                        <h6 class="mb-1">Key Features</h6>
+                        <ul class="small mb-2">
                             <li><i class="bi bi-geo-alt text-primary"></i> Real-time radiosonde tracking with live map display</li>
                             <li><i class="bi bi-broadcast text-primary"></i> Support for multiple RTL-SDR devices simultaneously</li>
                             <li><i class="bi bi-wifi text-primary"></i> MQTT and HTTP upload to OpenWX.de</li>
@@ -2539,25 +2878,25 @@
                             <li><i class="bi bi-file-earmark-code text-primary"></i> RS41, RS92, DFM, M10, M20 and other sonde types</li>
                         </ul>
 
-                        <h6 class="mb-2">Copyright &amp; License</h6>
-                        <p class="small"><strong>Copyright &copy; 2025-2026 by DL2MF</strong><br>
+                        <h6 class="mb-1">Copyright &amp; License</h6>
+                        <p class="small mb-2"><span class="d-flex justify-content-between align-items-baseline"><strong>Copyright &copy; 2025-2026 by DL2MF</strong><span class="text-muted"><i class="bi bi-robot"></i> Generated with AI</span></span>
                         This software is distributed under the GNU General Public License v2.0 or later.</p>
 
-                        <h6 class="mb-2">Contact &amp; Support</h6>
+                        <h6 class="mb-1">Contact &amp; Support</h6>
                         <p class="small mb-0">
                             <i class="bi bi-envelope"></i> E-Mail: <a href="mailto:dl2mf@darc.de">dl2mf@darc.de</a><br>
                             <i class="bi bi-globe"></i> Website: <a href="https://openwx.de" target="_blank">openwx.de</a>
                         </p>
 
-                        <div class="alert alert-danger border-0 mt-3 mb-0 py-2 small text-center" style="background: rgba(220,53,69,0.08);">
+                        <div class="alert alert-danger border-0 mt-2 mb-0 py-1 small text-center" style="background: rgba(220,53,69,0.08);">
                             <i class="bi bi-heart-fill text-danger"></i> Made with love for the amateur radio community
                         </div>
                     </div>
 
                     <!-- German Content -->
                     <div id="aboutContentDE" style="display:none;">
-                        <h6 class="mb-3">Systeminformationen</h6>
-                        <table class="table table-bordered table-sm mb-4">
+                        <h6 class="mb-2">Systeminformationen</h6>
+                        <table class="table table-bordered table-sm mb-2">
                             <tbody>
                                 <tr><th style="width:35%">Anwendung</th><td>OpenWX.de Radiosonden-Tracking-System (SDR Gateway)</td></tr>
                                 <tr><th>Version</th><td>V{{ version }} (Release)</td></tr>
@@ -2567,11 +2906,10 @@
                             </tbody>
                         </table>
 
-                        <h6 class="mb-2">Beschreibung</h6>
-                        <p class="small">OpenWXSDR ist ein Echtzeit-Radiosonden-Empfangs- und Dekodiersystem f&uuml;r Amateurfunk-Enthusiasten. Das System empf&auml;ngt Radiosondensignale &uuml;ber RTL-SDR-Hardware und dekodiert die Telemetriedaten in Echtzeit.</p>
+                        <p class="small mb-2">OpenWXSDR ist ein Echtzeit-Radiosonden-Empfangs- und Dekodiersystem f&uuml;r Amateurfunk-Enthusiasten. Das System empf&auml;ngt Radiosondensignale &uuml;ber RTL-SDR-Hardware und dekodiert die Telemetriedaten in Echtzeit.</p>
 
-                        <h6 class="mb-2">Hauptmerkmale</h6>
-                        <ul class="small">
+                        <h6 class="mb-1">Hauptmerkmale</h6>
+                        <ul class="small mb-2">
                             <li><i class="bi bi-geo-alt text-primary"></i> Echtzeit-Radiosonden-Tracking mit Live-Kartenanzeige</li>
                             <li><i class="bi bi-broadcast text-primary"></i> Unterst&uuml;tzung mehrerer RTL-SDR-Ger&auml;te gleichzeitig</li>
                             <li><i class="bi bi-wifi text-primary"></i> MQTT- und HTTP-Upload zu OpenWX.de</li>
@@ -2579,23 +2917,115 @@
                             <li><i class="bi bi-file-earmark-code text-primary"></i> RS41, RS92, DFM, M10, M20 und weitere Sondentypen</li>
                         </ul>
 
-                        <h6 class="mb-2">Copyright &amp; Lizenz</h6>
-                        <p class="small"><strong>Copyright &copy; 2025-2026 by DL2MF</strong><br>
+                        <h6 class="mb-1">Copyright &amp; Lizenz</h6>
+                        <p class="small mb-2"><span class="d-flex justify-content-between align-items-baseline"><strong>Copyright &copy; 2025-2026 by DL2MF</strong><span class="text-muted"><i class="bi bi-robot"></i> Mit KI erstellt</span></span>
                         Diese Software wird unter der GNU General Public License v2.0 oder sp&auml;ter vertrieben.</p>
 
-                        <h6 class="mb-2">Kontakt &amp; Support</h6>
+                        <h6 class="mb-1">Kontakt &amp; Support</h6>
                         <p class="small mb-0">
                             <i class="bi bi-envelope"></i> E-Mail: <a href="mailto:dl2mf@darc.de">dl2mf@darc.de</a><br>
                             <i class="bi bi-globe"></i> Website: <a href="https://openwx.de" target="_blank">openwx.de</a>
                         </p>
 
-                        <div class="alert alert-danger border-0 mt-3 mb-0 py-2 small text-center" style="background: rgba(220,53,69,0.08);">
+                        <div class="alert alert-danger border-0 mt-2 mb-0 py-1 small text-center" style="background: rgba(220,53,69,0.08);">
                             <i class="bi bi-heart-fill text-danger"></i> Mit Liebe f&uuml;r die Amateurfunk-Community erstellt
                         </div>
                     </div>
                 </div>
-                <div class="modal-footer">
-                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal" id="aboutCloseBtn">Close</button>
+                <div class="modal-footer py-2 d-flex justify-content-between">
+                    <button type="button" class="btn btn-outline-secondary btn-sm" id="aboutCreditsBtn" onclick="showCreditsModal()"><i class="bi bi-award"></i> Credits</button>
+                    <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal" id="aboutCloseBtn">Close</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Credits Modal -->
+    <div class="modal fade" id="creditsModal" tabindex="-1">
+        <div class="modal-dialog modal-lg modal-dialog-scrollable">
+            <div class="modal-content">
+                <div class="modal-header py-2">
+                    <h5 class="modal-title">
+                        <i class="bi bi-award"></i>
+                        <span id="creditsModalTitle">Credits</span>
+                    </h5>
+                    <div class="d-flex align-items-center ms-auto">
+                        <div class="btn-group btn-group-sm me-2">
+                            <button type="button" class="btn btn-outline-secondary" id="creditsLangEN" onclick="setCreditsLanguage('en')">EN</button>
+                            <button type="button" class="btn btn-outline-secondary" id="creditsLangDE" onclick="setCreditsLanguage('de')">DE</button>
+                        </div>
+                        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                    </div>
+                </div>
+                <div class="modal-body py-2">
+                    <div id="creditsContentEN" style="display:none;">
+                        <p class="small mb-2">OpenWXSDR builds on the work of these open source projects and services. Many thanks to their authors and contributors.</p>
+                        <table class="table table-bordered table-sm small mb-0">
+                            <thead class="table-light"><tr><th style="width:30%">Component</th><th>Used for</th><th style="width:20%">License</th></tr></thead>
+                            <tbody>
+                                <tr><td><a href="https://github.com/rs1729/RS" target="_blank" rel="noopener">rs1729/RS</a></td><td>Radiosonde decoders, dft_detect, RS92 GPS solver</td><td class="text-nowrap">GPL-3.0</td></tr>
+                                <tr><td><a href="https://github.com/projecthorus/radiosonde_auto_rx" target="_blank" rel="noopener">radiosonde_auto_rx</a></td><td>Decoder build chain, iMet-4 ID scheme, SondeHub formats</td><td class="text-nowrap">GPL-3.0</td></tr>
+                                <tr><td><a href="https://github.com/dl9rdz/rdz_ttgo_sonde" target="_blank" rel="noopener">rdz_ttgo_sonde</a></td><td>RS41, RS92, DFM, M10/M20 decoders (via OpenWXTTGO)</td><td class="text-nowrap">GPL-2.0+</td></tr>
+                                <tr><td><a href="https://github.com/oe5hpm/dxlAPRS" target="_blank" rel="noopener">dxlAPRS (OE5DXL)</a></td><td>Reed-Solomon and geodesy routines</td><td class="text-nowrap">GPL-2.0</td></tr>
+                                <tr><td><a href="https://github.com/quiet/libfec" target="_blank" rel="noopener">Reed-Solomon (Phil Karn, KA9Q)</a></td><td>Reed-Solomon error correction</td><td class="text-nowrap">LGPL-2.1</td></tr>
+                                <tr><td><a href="https://github.com/ka9q/ka9q-radio" target="_blank" rel="noopener">ka9q-radio</a></td><td>Optional multichannel SDR backend</td><td class="text-nowrap">GPL-3.0</td></tr>
+                                <tr><td><a href="https://gitea.osmocom.org/sdr/rtl-sdr" target="_blank" rel="noopener">librtlsdr (osmocom)</a></td><td>RTL-SDR hardware access</td><td class="text-nowrap">GPL-2.0+</td></tr>
+                                <tr><td><a href="https://github.com/airspy/airspyone_host" target="_blank" rel="noopener">libairspy</a></td><td>Airspy hardware access</td><td class="text-nowrap">BSD-3-Clause</td></tr>
+                                <tr><td><a href="https://github.com/pyrtlsdr/pyrtlsdr" target="_blank" rel="noopener">pyrtlsdr</a></td><td>Python RTL-SDR bindings</td><td class="text-nowrap">GPL-3.0</td></tr>
+                                <tr><td><a href="https://flask.palletsprojects.com" target="_blank" rel="noopener">Flask</a></td><td>Web server and API</td><td class="text-nowrap">BSD-3-Clause</td></tr>
+                                <tr><td><a href="https://github.com/corydolphin/flask-cors" target="_blank" rel="noopener">Flask-CORS</a></td><td>Cross-origin API access</td><td class="text-nowrap">MIT</td></tr>
+                                <tr><td><a href="https://requests.readthedocs.io" target="_blank" rel="noopener">Requests</a></td><td>HTTP uploads (OpenWX.de, SondeHub)</td><td class="text-nowrap">Apache-2.0</td></tr>
+                                <tr><td><a href="https://github.com/eclipse-paho/paho.mqtt.python" target="_blank" rel="noopener">paho-mqtt (Eclipse)</a></td><td>MQTT upload</td><td class="text-nowrap">EPL-2.0 / EDL-1.0</td></tr>
+                                <tr><td><a href="https://numpy.org" target="_blank" rel="noopener">NumPy</a></td><td>Signal processing</td><td class="text-nowrap">BSD-3-Clause</td></tr>
+                                <tr><td><a href="https://scipy.org" target="_blank" rel="noopener">SciPy</a></td><td>Filters and spectrum analysis</td><td class="text-nowrap">BSD-3-Clause</td></tr>
+                                <tr><td><a href="https://python-pillow.org" target="_blank" rel="noopener">Pillow</a></td><td>Waterfall and Kindle images</td><td class="text-nowrap">MIT-CMU</td></tr>
+                                <tr><td><a href="https://pyyaml.org" target="_blank" rel="noopener">PyYAML</a></td><td>Configuration files</td><td class="text-nowrap">MIT</td></tr>
+                                <tr><td><a href="https://github.com/giampaolo/psutil" target="_blank" rel="noopener">psutil</a></td><td>System health monitoring</td><td class="text-nowrap">BSD-3-Clause</td></tr>
+                                <tr><td><a href="https://github.com/dateutil/dateutil" target="_blank" rel="noopener">python-dateutil / pytz</a></td><td>Time zone handling</td><td class="text-nowrap">Apache-2.0 / BSD, MIT</td></tr>
+                                <tr><td><a href="https://getbootstrap.com" target="_blank" rel="noopener">Bootstrap / Bootstrap Icons</a></td><td>Web UI layout and icons</td><td class="text-nowrap">MIT</td></tr>
+                                <tr><td><a href="https://leafletjs.com" target="_blank" rel="noopener">Leaflet / Leaflet.heat</a></td><td>Interactive map, heatmap</td><td class="text-nowrap">BSD-2-Clause</td></tr>
+                                <tr><td><a href="https://www.chartjs.org" target="_blank" rel="noopener">Chart.js / date-fns adapter</a></td><td>Charts and statistics</td><td class="text-nowrap">MIT</td></tr>
+                                <tr><td><a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a></td><td>Map data</td><td class="text-nowrap">ODbL</td></tr>
+                                <tr><td><a href="https://sondehub.org" target="_blank" rel="noopener">SondeHub</a></td><td>Radiosonde tracking network</td><td class="text-nowrap">Service</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <div id="creditsContentDE" style="display:none;">
+                        <p class="small mb-2">OpenWXSDR baut auf der Arbeit dieser Open-Source-Projekte und Dienste auf. Vielen Dank an ihre Autoren und Mitwirkenden.</p>
+                        <table class="table table-bordered table-sm small mb-0">
+                            <thead class="table-light"><tr><th style="width:30%">Komponente</th><th>Verwendung</th><th style="width:20%">Lizenz</th></tr></thead>
+                            <tbody>
+                                <tr><td><a href="https://github.com/rs1729/RS" target="_blank" rel="noopener">rs1729/RS</a></td><td>Radiosonden-Decoder, dft_detect, RS92-GPS-L&ouml;ser</td><td class="text-nowrap">GPL-3.0</td></tr>
+                                <tr><td><a href="https://github.com/projecthorus/radiosonde_auto_rx" target="_blank" rel="noopener">radiosonde_auto_rx</a></td><td>Decoder-Build, iMet-4-ID-Schema, SondeHub-Formate</td><td class="text-nowrap">GPL-3.0</td></tr>
+                                <tr><td><a href="https://github.com/dl9rdz/rdz_ttgo_sonde" target="_blank" rel="noopener">rdz_ttgo_sonde</a></td><td>RS41-, RS92-, DFM-, M10/M20-Decoder (&uuml;ber OpenWXTTGO)</td><td class="text-nowrap">GPL-2.0+</td></tr>
+                                <tr><td><a href="https://github.com/oe5hpm/dxlAPRS" target="_blank" rel="noopener">dxlAPRS (OE5DXL)</a></td><td>Reed-Solomon- und Geod&auml;sie-Routinen</td><td class="text-nowrap">GPL-2.0</td></tr>
+                                <tr><td><a href="https://github.com/quiet/libfec" target="_blank" rel="noopener">Reed-Solomon (Phil Karn, KA9Q)</a></td><td>Reed-Solomon-Fehlerkorrektur</td><td class="text-nowrap">LGPL-2.1</td></tr>
+                                <tr><td><a href="https://github.com/ka9q/ka9q-radio" target="_blank" rel="noopener">ka9q-radio</a></td><td>Optionales Mehrkanal-SDR-Backend</td><td class="text-nowrap">GPL-3.0</td></tr>
+                                <tr><td><a href="https://gitea.osmocom.org/sdr/rtl-sdr" target="_blank" rel="noopener">librtlsdr (osmocom)</a></td><td>RTL-SDR-Hardwarezugriff</td><td class="text-nowrap">GPL-2.0+</td></tr>
+                                <tr><td><a href="https://github.com/airspy/airspyone_host" target="_blank" rel="noopener">libairspy</a></td><td>Airspy-Hardwarezugriff</td><td class="text-nowrap">BSD-3-Clause</td></tr>
+                                <tr><td><a href="https://github.com/pyrtlsdr/pyrtlsdr" target="_blank" rel="noopener">pyrtlsdr</a></td><td>Python-RTL-SDR-Anbindung</td><td class="text-nowrap">GPL-3.0</td></tr>
+                                <tr><td><a href="https://flask.palletsprojects.com" target="_blank" rel="noopener">Flask</a></td><td>Webserver und API</td><td class="text-nowrap">BSD-3-Clause</td></tr>
+                                <tr><td><a href="https://github.com/corydolphin/flask-cors" target="_blank" rel="noopener">Flask-CORS</a></td><td>Cross-Origin-API-Zugriff</td><td class="text-nowrap">MIT</td></tr>
+                                <tr><td><a href="https://requests.readthedocs.io" target="_blank" rel="noopener">Requests</a></td><td>HTTP-Uploads (OpenWX.de, SondeHub)</td><td class="text-nowrap">Apache-2.0</td></tr>
+                                <tr><td><a href="https://github.com/eclipse-paho/paho.mqtt.python" target="_blank" rel="noopener">paho-mqtt (Eclipse)</a></td><td>MQTT-Upload</td><td class="text-nowrap">EPL-2.0 / EDL-1.0</td></tr>
+                                <tr><td><a href="https://numpy.org" target="_blank" rel="noopener">NumPy</a></td><td>Signalverarbeitung</td><td class="text-nowrap">BSD-3-Clause</td></tr>
+                                <tr><td><a href="https://scipy.org" target="_blank" rel="noopener">SciPy</a></td><td>Filter und Spektrumanalyse</td><td class="text-nowrap">BSD-3-Clause</td></tr>
+                                <tr><td><a href="https://python-pillow.org" target="_blank" rel="noopener">Pillow</a></td><td>Wasserfall- und Kindle-Bilder</td><td class="text-nowrap">MIT-CMU</td></tr>
+                                <tr><td><a href="https://pyyaml.org" target="_blank" rel="noopener">PyYAML</a></td><td>Konfigurationsdateien</td><td class="text-nowrap">MIT</td></tr>
+                                <tr><td><a href="https://github.com/giampaolo/psutil" target="_blank" rel="noopener">psutil</a></td><td>System&uuml;berwachung</td><td class="text-nowrap">BSD-3-Clause</td></tr>
+                                <tr><td><a href="https://github.com/dateutil/dateutil" target="_blank" rel="noopener">python-dateutil / pytz</a></td><td>Zeitzonen</td><td class="text-nowrap">Apache-2.0 / BSD, MIT</td></tr>
+                                <tr><td><a href="https://getbootstrap.com" target="_blank" rel="noopener">Bootstrap / Bootstrap Icons</a></td><td>Web-UI-Layout und Icons</td><td class="text-nowrap">MIT</td></tr>
+                                <tr><td><a href="https://leafletjs.com" target="_blank" rel="noopener">Leaflet / Leaflet.heat</a></td><td>Interaktive Karte, Heatmap</td><td class="text-nowrap">BSD-2-Clause</td></tr>
+                                <tr><td><a href="https://www.chartjs.org" target="_blank" rel="noopener">Chart.js / date-fns adapter</a></td><td>Diagramme und Statistiken</td><td class="text-nowrap">MIT</td></tr>
+                                <tr><td><a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a></td><td>Kartendaten</td><td class="text-nowrap">ODbL</td></tr>
+                                <tr><td><a href="https://sondehub.org" target="_blank" rel="noopener">SondeHub</a></td><td>Radiosonden-Tracking-Netzwerk</td><td class="text-nowrap">Service</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+                <div class="modal-footer py-2 d-flex justify-content-between">
+                    <button type="button" class="btn btn-outline-secondary btn-sm" id="creditsBackBtn" onclick="showAboutFromCredits()"><i class="bi bi-arrow-left"></i> About</button>
+                    <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal" id="creditsCloseBtn">Close</button>
                 </div>
             </div>
         </div>
@@ -2685,6 +3115,8 @@
                                 <option value="30">1 month</option>
                                 <option value="60">2 months</option>
                                 <option value="90">3 months</option>
+                                <option value="182">6 months</option>
+                                <option value="365">1 year</option>
                             </select>
                         </div>
                     </div>

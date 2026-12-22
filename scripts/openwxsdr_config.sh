@@ -581,9 +581,7 @@ configure_station() {
             --menu "Configure station identity and location\n" $WT_HEIGHT $WT_WIDTH $WT_MENU_HEIGHT \
             "1" "$(mi 'Callsign' "$(yaml_read station.callsign)")" \
             "2" "$(mi 'Position' "$(yaml_read station.lat), $(yaml_read station.lon), $(yaml_read station.alt)m")" \
-            "3" "$(mi 'APRS Passcode' "$(yaml_read station.aprs_passcode)")" \
             "4" "$(mi 'Upload Position' "$(yaml_read station.upload_position)")" \
-            "5" "$(mi 'Gateway Symbol' "$(yaml_read station.gateway_symbol)")" \
             "6" "$(mi 'Receiver & Antenna' "$(yaml_read station.receiver) / $(yaml_read station.antenna)")" \
             "7" "$(mi 'Upload Interval' "$(yaml_read station.upload_interval) min")" \
             "8" "View Current Settings" \
@@ -597,9 +595,7 @@ configure_station() {
                 edit_text station.lon "Longitude" "Enter longitude (decimal degrees, E positive):"; chk || break
                 edit_num  station.alt "Altitude" "Enter altitude (metres ASL):"; chk || break
                 ;;
-            3) edit_text station.aprs_passcode "APRS Passcode" "Enter APRS passcode\n(Generate at https://apps.magicbug.co.uk/passcode/):"; chk || break ;;
             4) edit_bool station.upload_position "Upload Position" "Upload your listener position to networks?"; chk || break ;;
-            5) edit_text station.gateway_symbol "Gateway Symbol" "Enter APRS symbol (e.g. /r = receiver, R0 = gateway):"; chk || break ;;
             6)
                 edit_text station.receiver "Receiver" "Enter receiver hardware description:"; chk || break
                 edit_text station.antenna "Antenna" "Enter antenna type:"; chk || break
@@ -612,7 +608,6 @@ Latitude:        $(yaml_read station.lat)
 Longitude:       $(yaml_read station.lon)
 Altitude:        $(yaml_read station.alt) m
 Upload Position: $(yaml_read station.upload_position)
-Gateway Symbol:  $(yaml_read station.gateway_symbol)
 Receiver:        $(yaml_read station.receiver)
 Antenna:         $(yaml_read station.antenna)
 Upload Interval: $(yaml_read station.upload_interval) min"
@@ -632,24 +627,21 @@ configure_sdr() {
             --menu "Configure SDR type and receiver settings\n" $WT_HEIGHT $WT_WIDTH $WT_MENU_HEIGHT \
             "1" "$(mi 'Select SDR Type' "$(yaml_read sdr.type)")" \
             "2" "Configure RTL-SDR" \
-            "3" "Configure KA9Q Radio" \
-            "4" "Configure Flux242" \
-            "5" "Configure Airspy" \
-            "6" "$(mi 'Airspy Support' "$(yaml_read sdr.airspy_support)")" \
+            "3" "Configure Airspy" \
+            "4" "Configure KA9Q Radio" \
+            "5" "$(mi 'Airspy Support' "$(yaml_read sdr.airspy_support)")" \
             "B" "Back to Main Menu" \
             3>&1 1>&2 2>&3) || { RETURN_TO_MAIN=1; break; }
 
         case $CHOICE in
             1) edit_choice sdr.type "Select SDR Type" "Choose SDR type:" \
-                    "rtlsdr" "RTL-SDR USB Dongle" \
-                    "ka9q" "KA9Q Radio" \
-                    "flux242" "Flux242 Receiver" \
-                    "airspy" "Airspy Mini/R2"; chk || break ;;
+                    "rtlsdr" "RTL-SDR USB dongle(s), owxrx" \
+                    "airspy" "Airspy Mini/R2" \
+                    "ka9q" "KA9Q Radio"; chk || break ;;
             2) configure_rtlsdr; chk || break ;;
-            3) configure_ka9q; chk || break ;;
-            4) configure_flux242; chk || break ;;
-            5) configure_airspy; chk || break ;;
-            6) edit_bool sdr.airspy_support "Airspy Support" "Enable Airspy support?\n(Requires installation via install.sh)"; chk || break ;;
+            3) configure_airspy; chk || break ;;
+            4) configure_ka9q; chk || break ;;
+            5) edit_bool sdr.airspy_support "Airspy Support" "Enable Airspy support?\n(Requires installation via install.sh)"; chk || break ;;
             B) break ;;
         esac
     done
@@ -659,15 +651,17 @@ configure_rtlsdr() {
     while true; do
         CHOICE=$(whiptail --title "RTL-SDR Configuration" --cancel-button "Main Menu" \
             --menu "Configure RTL-SDR devices (up to 4)\n" $WT_HEIGHT $WT_WIDTH $WT_MENU_HEIGHT \
-            "1" "$(mi 'Device 1 (Scanner)' "$(yaml_read 'sdr.rtlsdr.devices[0].serial')")" \
+            "1" "$(mi 'Device 1' "$(yaml_read 'sdr.rtlsdr.devices[0].serial')")" \
             "2" "$(mi 'Device 2' "$(yaml_read 'sdr.rtlsdr.devices[1].serial')")" \
             "3" "$(mi 'Device 3' "$(yaml_read 'sdr.rtlsdr.devices[2].serial')")" \
             "4" "$(mi 'Device 4' "$(yaml_read 'sdr.rtlsdr.devices[3].serial')")" \
+            "5" "$(mi 'Overload Check' "$(yaml_read sdr.rtlsdr.gain_check_interval) s")" \
             "B" "Back to SDR Menu" \
             3>&1 1>&2 2>&3) || { RETURN_TO_MAIN=1; break; }
 
         case $CHOICE in
             1|2|3|4) configure_rtlsdr_device $((CHOICE - 1)); chk || break ;;
+            5) edit_num sdr.rtlsdr.gain_check_interval "Overload Check" "Seconds between overload checks (0 = off):" 0 3600; chk || break ;;
             B) break ;;
         esac
     done
@@ -678,27 +672,19 @@ configure_rtlsdr_device() {
     local p="sdr.rtlsdr.devices[$idx]"
     while true; do
         CHOICE=$(whiptail --title "RTL-SDR Device $((idx + 1))" --cancel-button "Main Menu" \
-            --menu "Configure device settings\n" $WT_HEIGHT $WT_WIDTH $WT_MENU_HEIGHT \
+            --menu "Configure device settings\n(add further devices in config.yaml)\n" $WT_HEIGHT $WT_WIDTH $WT_MENU_HEIGHT \
             "1" "$(mi 'Serial Number' "$(yaml_read "$p.serial")")" \
             "2" "$(mi 'Center Frequency' "$(yaml_read "$p.center_freq")")" \
-            "3" "$(mi 'Sample Rate' "$(yaml_read "$p.sample_rate")")" \
-            "4" "$(mi 'Gain' "$(yaml_read "$p.gain")")" \
-            "5" "$(mi 'PPM Error' "$(yaml_read "$p.ppm_error")")" \
-            "6" "$(mi 'Decoder Mode' "$(yaml_read "$p.decoder_mode")")" \
-            "7" "$(mi 'Max Channels' "$(yaml_read "$p.max_channels")")" \
+            "3" "$(mi 'Gain' "$(yaml_read "$p.gain")")" \
+            "4" "$(mi 'PPM Error' "$(yaml_read "$p.ppm_error")")" \
             "B" "Back" \
             3>&1 1>&2 2>&3) || { RETURN_TO_MAIN=1; break; }
 
         case $CHOICE in
             1) edit_text "$p.serial" "Serial Number" "Enter serial number (e.g. NESDR001):"; chk || break ;;
-            2) edit_num  "$p.center_freq" "Center Frequency" "Enter center frequency in Hz (e.g. 404600000):"; chk || break ;;
-            3) edit_num  "$p.sample_rate" "Sample Rate" "Enter sample rate in Hz (e.g. 2400000):"; chk || break ;;
-            4) edit_num  "$p.gain" "Gain" "Enter gain (0 = auto, or 0-50):" 0 50; chk || break ;;
-            5) edit_num  "$p.ppm_error" "PPM Error" "Enter PPM error correction:"; chk || break ;;
-            6) edit_choice "$p.decoder_mode" "Decoder Mode" "Choose decoder mode:" \
-                    "legacy" "rtl_fm + rs1729 (stable)" \
-                    "channelizer" "iq_dec multi-channel (experimental)"; chk || break ;;
-            7) edit_num  "$p.max_channels" "Max Channels" "Enter max channels (1-4 for RTL-SDR):" 1 4; chk || break ;;
+            2) edit_num  "$p.center_freq" "Center Frequency" "Enter center frequency in Hz (window = +-1.08 MHz, e.g. 403500000):"; chk || break ;;
+            3) edit_num  "$p.gain" "Gain" "Enter gain (0 = auto, or 0-50 dB):" 0 50; chk || break ;;
+            4) edit_num  "$p.ppm_error" "PPM Error" "Enter PPM error correction:"; chk || break ;;
             B) break ;;
         esac
     done
@@ -712,7 +698,7 @@ configure_ka9q() {
             "2" "$(mi 'Port' "$(yaml_read sdr.ka9q.port)")" \
             "3" "$(mi 'Network Interface' "$(yaml_read sdr.ka9q.interface)")" \
             "4" "$(mi 'Dynamic Channels' "$(yaml_read sdr.ka9q.enable_dynamic_channels)")" \
-            "5" "Hostnames" \
+            "5" "$(mi 'Radio Hostname' "$(yaml_read sdr.ka9q.radio_hostname)")" \
             "6" "$(mi 'Max Channels' "$(yaml_read sdr.ka9q.max_channels)")" \
             "7" "Scanning Mode" \
             "8" "$(mi 'RTP Byte Swap' "$(yaml_read sdr.ka9q.rtp_byte_swap)")" \
@@ -725,10 +711,7 @@ configure_ka9q() {
             2) edit_num  sdr.ka9q.port "Port" "Enter RTP multicast port:"; chk || break ;;
             3) edit_text sdr.ka9q.interface "Network Interface" "Enter network interface (e.g. eth0, wlan0, 0.0.0.0):"; chk || break ;;
             4) edit_bool sdr.ka9q.enable_dynamic_channels "Dynamic Channels" "Enable dynamic channel management?"; chk || break ;;
-            5)
-                edit_text sdr.ka9q.radio_hostname "Radio Hostname" "Enter KA9Q radio hostname:"; chk || break
-                edit_text sdr.ka9q.pcm_hostname "PCM Hostname" "Enter PCM multicast hostname:"; chk || break
-                ;;
+            5) edit_text sdr.ka9q.radio_hostname "Radio Hostname" "Enter KA9Q radio hostname:"; chk || break ;;
             6) edit_num  sdr.ka9q.max_channels "Max Channels" "Enter max concurrent channels (1-10):" 1 10; chk || break ;;
             7) configure_ka9q_scanning; chk || break ;;
             8) edit_bool sdr.ka9q.rtp_byte_swap "RTP Byte Swap" "Enable RTP byte swapping?\n(Required on little-endian hosts)"; chk || break ;;
@@ -738,7 +721,6 @@ configure_ka9q() {
 Interface:        $(yaml_read sdr.ka9q.interface)
 Dynamic Channels: $(yaml_read sdr.ka9q.enable_dynamic_channels)
 Radio Hostname:   $(yaml_read sdr.ka9q.radio_hostname)
-PCM Hostname:     $(yaml_read sdr.ka9q.pcm_hostname)
 Max Channels:     $(yaml_read sdr.ka9q.max_channels)
 Scanning Mode:    $(yaml_read sdr.ka9q.scanning_mode)
 RTP Byte Swap:    $(yaml_read sdr.ka9q.rtp_byte_swap)"
@@ -772,47 +754,6 @@ configure_ka9q_scanning() {
     done
 }
 
-configure_flux242() {
-    while true; do
-        CHOICE=$(whiptail --title "Flux242 Configuration" --cancel-button "Main Menu" \
-            --menu "Configure Flux242 receiver settings\n" $WT_HEIGHT $WT_WIDTH $WT_MENU_HEIGHT \
-            "1" "$(mi 'Center Frequency' "$(yaml_read sdr.flux242.center_freq)")" \
-            "2" "$(mi 'Sample Rate' "$(yaml_read sdr.flux242.sample_rate)")" \
-            "3" "$(mi 'Gain' "$(yaml_read sdr.flux242.gain)")" \
-            "4" "$(mi 'PPM Error' "$(yaml_read sdr.flux242.ppm_error)")" \
-            "5" "$(mi 'Detection Threshold' "$(yaml_read sdr.flux242.threshold)")" \
-            "6" "UDP Ports" \
-            "7" "$(mi 'Script Path' "$(yaml_read sdr.flux242.script_path)")" \
-            "8" "View Current Settings" \
-            "B" "Back to SDR Menu" \
-            3>&1 1>&2 2>&3) || { RETURN_TO_MAIN=1; break; }
-
-        case $CHOICE in
-            1) edit_num  sdr.flux242.center_freq "Center Frequency" "Enter center frequency in Hz:"; chk || break ;;
-            2) edit_num  sdr.flux242.sample_rate "Sample Rate" "Enter sample rate in Hz (2400000 recommended):"; chk || break ;;
-            3) edit_num  sdr.flux242.gain "Gain" "Enter gain (0 = auto, or 0-50):" 0 50; chk || break ;;
-            4) edit_num  sdr.flux242.ppm_error "PPM Error" "Enter PPM error correction:"; chk || break ;;
-            5) edit_num  sdr.flux242.threshold "Detection Threshold" "Enter detection threshold in dB (4-5 recommended):"; chk || break ;;
-            6)
-                edit_num sdr.flux242.udp_port "UDP Port" "Enter UDP port for decoded JSON frames:"; chk || break
-                edit_num sdr.flux242.power_port "Power Port" "Enter UDP port for power scanning data:"; chk || break
-                edit_num sdr.flux242.debug_port "Debug Port" "Enter UDP port for debug info:"; chk || break
-                ;;
-            7) edit_text sdr.flux242.script_path "Script Path" "Enter ABSOLUTE path to receivemultisonde.sh:"; chk || break ;;
-            8)
-                show_message "Flux242 Settings" \
-"Center Frequency: $(yaml_read sdr.flux242.center_freq) Hz
-Sample Rate:      $(yaml_read sdr.flux242.sample_rate) Hz
-Gain:             $(yaml_read sdr.flux242.gain)
-Threshold:        $(yaml_read sdr.flux242.threshold) dB
-UDP Port:         $(yaml_read sdr.flux242.udp_port)
-Script:           $(yaml_read sdr.flux242.script_path)"
-                ;;
-            B) break ;;
-        esac
-    done
-}
-
 configure_airspy() {
     while true; do
         CHOICE=$(whiptail --title "Airspy Configuration" --cancel-button "Main Menu" \
@@ -822,10 +763,8 @@ configure_airspy() {
             "3" "$(mi 'Sample Rate' "$(yaml_read sdr.airspy.sample_rate)")" \
             "4" "$(mi 'Decode Mode' "$(yaml_read sdr.airspy.decode_mode)")" \
             "5" "Gain Settings" \
-            "6" "$(mi 'Max Channels' "$(yaml_read sdr.airspy.max_channels)")" \
-            "7" "$(mi 'Detection Threshold' "$(yaml_read sdr.airspy.detection_threshold)")" \
-            "8" "$(mi 'PPM Correction' "$(yaml_read sdr.airspy.ppm_correction)")" \
-            "9" "View Current Settings" \
+            "6" "$(mi 'PPM Correction' "$(yaml_read sdr.airspy.ppm_correction)")" \
+            "7" "View Current Settings" \
             "B" "Back to SDR Menu" \
             3>&1 1>&2 2>&3) || { RETURN_TO_MAIN=1; break; }
 
@@ -838,25 +777,22 @@ configure_airspy() {
                     "2500000" "2.5 MHz (Airspy R2)" \
                     "10000000" "10 MHz (Airspy R2)"; chk || break ;;
             4) edit_choice sdr.airspy.decode_mode "Decode Mode" "Choose decode mode:" \
-                    "legacy" "airspy_rx -> sox -> decoder (reliable)" \
-                    "channelizer" "Python multi-channel (experimental)"; chk || break ;;
+                    "owxrx" "all sondes in the window in parallel (recommended)" \
+                    "legacy" "airspy_rx -> sox -> rs1729, one sonde"; chk || break ;;
             5)
                 edit_num sdr.airspy.gain "Decode Gain" "Enter decode gain (0-14):" 0 14; chk || break
-                edit_num sdr.airspy.scan_gain "Scan Gain" "Enter scan gain (0-14):" 0 14; chk || break
-                edit_num sdr.airspy.scan_gain_fallback "Fallback Gain" "Enter fallback scan gain (0-14):" 0 14; chk || break
+                edit_num sdr.airspy.scan_gain "Scan Gain" "Enter legacy scan gain (0-14):" 0 14; chk || break
+                edit_num sdr.airspy.scan_gain_fallback "Fallback Gain" "Enter legacy fallback scan gain (0-14):" 0 14; chk || break
                 ;;
-            6) edit_num  sdr.airspy.max_channels "Max Channels" "Enter max channels (1-8 for Airspy):" 1 8; chk || break ;;
-            7) edit_num  sdr.airspy.detection_threshold "Detection Threshold" "Enter signal detection threshold (dB):"; chk || break ;;
-            8) edit_num  sdr.airspy.ppm_correction "PPM Correction" "Enter PPM frequency correction:"; chk || break ;;
-            9)
+            6) edit_num  sdr.airspy.ppm_correction "PPM Correction" "Enter PPM frequency correction:"; chk || break ;;
+            7)
                 show_message "Airspy Settings" \
 "Serial:           $(yaml_read sdr.airspy.serial)
 Center Frequency: $(yaml_read sdr.airspy.center_freq) Hz
 Sample Rate:      $(yaml_read sdr.airspy.sample_rate) Hz
 Decode Mode:      $(yaml_read sdr.airspy.decode_mode)
 Gain / Scan:      $(yaml_read sdr.airspy.gain) / $(yaml_read sdr.airspy.scan_gain)
-Max Channels:     $(yaml_read sdr.airspy.max_channels)
-Threshold:        $(yaml_read sdr.airspy.detection_threshold) dB"
+PPM:              $(yaml_read sdr.airspy.ppm_correction)"
                 ;;
             B) break ;;
         esac
@@ -864,53 +800,45 @@ Threshold:        $(yaml_read sdr.airspy.detection_threshold) dB"
 }
 
 #==============================================================================
-# Detection & Receivers Configuration
+# Detection Configuration
 #==============================================================================
 
 configure_detection() {
     while true; do
-        CHOICE=$(whiptail --title "Detection & Receivers" --cancel-button "Main Menu" \
-            --menu "Configure signal detection and receiver settings\n" $WT_HEIGHT $WT_WIDTH $WT_MENU_HEIGHT \
+        CHOICE=$(whiptail --title "Detection & Band Sweep" --cancel-button "Main Menu" \
+            --menu "Configure signal detection\n" $WT_HEIGHT $WT_WIDTH $WT_MENU_HEIGHT \
             "1" "Priority Frequency" \
-            "2" "Detection Thresholds" \
-            "3" "DFT Detection" \
-            "4" "$(mi 'Max Concurrent Decoders' "$(yaml_read receivers.max_concurrent)")" \
-            "5" "$(mi 'Receiver Bandwidth' "$(yaml_read receivers.bandwidth)")" \
-            "6" "$(mi 'Scan Interval' "$(yaml_read receivers.scan_interval)")" \
-            "7" "$(mi 'Min Signal Strength' "$(yaml_read receivers.min_signal_strength)")" \
-            "8" "Frequency Blacklist (info)" \
-            "9" "View Current Settings" \
+            "2" "Band Sweep" \
+            "3" "24 h Band Waterfall" \
+            "4" "Airspy Legacy Scanner" \
+            "5" "Frequency Blacklist (info)" \
+            "6" "View Current Settings" \
             "B" "Back to Main Menu" \
             3>&1 1>&2 2>&3) || { RETURN_TO_MAIN=1; break; }
 
         case $CHOICE in
             1) configure_priority_freq; chk || break ;;
-            2) configure_thresholds; chk || break ;;
-            3) configure_dft_detection; chk || break ;;
-            4) edit_num receivers.max_concurrent "Max Concurrent" "Enter max concurrent decoders per device (1 recommended):" 1 4; chk || break ;;
-            5) edit_num receivers.bandwidth "Bandwidth" "Enter receiver bandwidth (Hz):"; chk || break ;;
-            6) edit_num receivers.scan_interval "Scan Interval" "Enter spectrum scan interval (seconds):"; chk || break ;;
-            7) edit_num receivers.min_signal_strength "Min Signal Strength" "Enter minimum SNR in dB:"; chk || break ;;
-            8)
+            2) configure_band_sweep; chk || break ;;
+            3) configure_spectrum_history; chk || break ;;
+            4) configure_legacy_scanner; chk || break ;;
+            5)
                 show_message "Frequency Blacklist" \
 "Current blacklist: $(yaml_read detection.frequency_blacklist)
 
-Frequency lists (MHz) are edited directly in config.yaml
-under detection.frequency_blacklist.
+Frequency lists (MHz) are edited in the web UI or directly
+in config.yaml under detection.frequency_blacklist.
 
 Example:
   frequency_blacklist: [401.90, 403.20, 405.50]"
                 ;;
-            9)
+            6)
                 show_message "Detection Settings" \
-"Detection Threshold: $(yaml_read detection.detection_threshold) dB
-Scan Threshold:      $(yaml_read detection.scan_threshold) dB
-Scan Check Time:     $(yaml_read detection.scan_check_time) s
-DC Notch:            $(yaml_read detection.dc_notch_hz) Hz
-Max Concurrent:      $(yaml_read receivers.max_concurrent)
-Bandwidth:           $(yaml_read receivers.bandwidth) Hz
-DFT Detection:       $(yaml_read detection.use_dft_detect)
-Priority Frequency:  $(yaml_read detection.priority_frequency) MHz"
+"Band Sweep:          $(yaml_read detection.band_sweep.enabled)
+Band:                $(yaml_read detection.band_sweep.band_min_hz) - $(yaml_read detection.band_sweep.band_max_hz) Hz
+Waterfall:           $(yaml_read detection.spectrum_history.enabled), $(yaml_read detection.spectrum_history.archive_days) days
+Priority Frequency:  $(yaml_read detection.priority_frequency) MHz
+Airspy Scan Thresh.: $(yaml_read detection.scan_threshold) dB
+DFT Detection:       $(yaml_read detection.use_dft_detect)"
                 ;;
             B) break ;;
         esac
@@ -920,11 +848,10 @@ Priority Frequency:  $(yaml_read detection.priority_frequency) MHz"
 configure_priority_freq() {
     while true; do
         CHOICE=$(whiptail --title "Priority Frequency" --cancel-button "Main Menu" \
-            --menu "Configure priority frequency checking\n" $WT_HEIGHT $WT_WIDTH $WT_MENU_HEIGHT \
+            --menu "Always decode this frequency on the SDR that covers it\n" $WT_HEIGHT $WT_WIDTH $WT_MENU_HEIGHT \
             "1" "$(mi 'Priority Frequency' "$(yaml_read detection.priority_frequency)")" \
             "2" "$(mi 'Expected Sonde Type' "$(yaml_read detection.priority_sonde_type)")" \
-            "3" "$(mi 'Check Timeout' "$(yaml_read detection.priority_check_timeout)")" \
-            "4" "Disable Priority Check" \
+            "3" "Disable Priority Frequency" \
             "B" "Back" \
             3>&1 1>&2 2>&3) || { RETURN_TO_MAIN=1; break; }
 
@@ -933,107 +860,119 @@ configure_priority_freq() {
             2) edit_choice detection.priority_sonde_type "Sonde Type" "Choose expected sonde type:" \
                     "RS41" "Vaisala RS41" \
                     "RS92" "Vaisala RS92" \
-                    "DFM" "Graw DFM" \
+                    "DFM" "Graw DFM / PS-15" \
                     "M10" "Meteomodem M10" \
                     "M20" "Meteomodem M20" \
-                    "iMet" "InterMet iMet" \
+                    "IMET" "Intermet iMet-4" \
                     "null" "Auto-detect"; chk || break ;;
-            3) edit_num  detection.priority_check_timeout "Check Timeout" "Enter check timeout (seconds):"; chk || break ;;
-            4) yaml_write detection.priority_frequency "null" && show_message "Priority Check" "Priority frequency check disabled (set to null)" ;;
+            3) yaml_write detection.priority_frequency "null" && show_message "Priority Frequency" "Priority frequency disabled (set to null)" ;;
             B) break ;;
         esac
     done
 }
 
-configure_thresholds() {
+configure_band_sweep() {
+    local p="detection.band_sweep"
     while true; do
-        CHOICE=$(whiptail --title "Detection Thresholds" --cancel-button "Main Menu" \
-            --menu "Configure signal detection thresholds\n" $WT_HEIGHT $WT_WIDTH $WT_MENU_HEIGHT \
-            "1" "$(mi 'FFT Size' "$(yaml_read detection.fft_size)")" \
-            "2" "$(mi 'Detection Threshold RTL' "$(yaml_read detection.detection_threshold)")" \
-            "3" "$(mi 'Scan Threshold Airspy' "$(yaml_read detection.scan_threshold)")" \
-            "4" "$(mi 'Scan Check Time' "$(yaml_read detection.scan_check_time)")" \
-            "5" "$(mi 'DC Notch Width' "$(yaml_read detection.dc_notch_hz)")" \
-            "6" "$(mi 'Failed Decode Cooldown' "$(yaml_read detection.failed_decode_cooldown_s)")" \
-            "7" "$(mi 'RS41 Fast-Path' "$(yaml_read detection.rs41_fastpath)")" \
+        CHOICE=$(whiptail --title "Band Sweep" --cancel-button "Main Menu" \
+            --menu "One SDR steps through band_min..band_max in segments\n" $WT_HEIGHT $WT_WIDTH $WT_MENU_HEIGHT \
+            "1" "$(mi 'Enabled' "$(yaml_read $p.enabled)")" \
+            "2" "$(mi 'Band' "$(yaml_read $p.band_min_hz) - $(yaml_read $p.band_max_hz)")" \
+            "3" "$(mi 'Dwell (empty segment)' "$(yaml_read $p.dwell_s) s")" \
+            "4" "$(mi 'Probe (new carrier)' "$(yaml_read $p.probe_s) s")" \
+            "5" "$(mi 'Hold (sonde decoding)' "$(yaml_read $p.hold_s) s")" \
             "B" "Back" \
             3>&1 1>&2 2>&3) || { RETURN_TO_MAIN=1; break; }
 
         case $CHOICE in
-            1) edit_num  detection.fft_size "FFT Size" "Enter FFT size (power of 2, e.g. 2048):"; chk || break ;;
-            2) edit_num  detection.detection_threshold "Detection Threshold" "Enter detection threshold (dB above noise):"; chk || break ;;
-            3) edit_num  detection.scan_threshold "Scan Threshold" "Enter Airspy scan threshold (dB):"; chk || break ;;
-            4) edit_num  detection.scan_check_time "Scan Check Time" "Enter spectrum integration time per scan (seconds):"; chk || break ;;
-            5) edit_num  detection.dc_notch_hz "DC Notch" "Enter DC notch width (Hz):"; chk || break ;;
-            6) edit_num  detection.failed_decode_cooldown_s "Failed Decode Cooldown" "Enter failed-decode cooldown (seconds):"; chk || break ;;
-            7) edit_bool detection.rs41_fastpath "RS41 Fast-Path" "Enable RS41 fast-path detection?\n(Skip DFT for RS41-width signals)"; chk || break ;;
+            1) edit_bool $p.enabled "Band Sweep" "Enable the band sweep?"; chk || break ;;
+            2)
+                edit_num $p.band_min_hz "Band Start" "Enter band start in Hz (e.g. 400000000):"; chk || break
+                edit_num $p.band_max_hz "Band End" "Enter band end in Hz (e.g. 406000000):"; chk || break
+                ;;
+            3) edit_num $p.dwell_s "Dwell" "Seconds on an empty segment:" 0.5 60; chk || break ;;
+            4) edit_num $p.probe_s "Probe" "Seconds a new carrier gets for a first frame:" 1 120; chk || break ;;
+            5) edit_num $p.hold_s "Hold" "Seconds a segment with a sonde is kept (0 = while heard):" 0 3600; chk || break ;;
             B) break ;;
         esac
     done
 }
 
-configure_dft_detection() {
+configure_spectrum_history() {
+    local p="detection.spectrum_history"
     while true; do
-        CHOICE=$(whiptail --title "DFT Detection" --cancel-button "Main Menu" \
-            --menu "Configure DFT-based sonde type detection\n" $WT_HEIGHT $WT_WIDTH $WT_MENU_HEIGHT \
-            "1" "$(mi 'DFT Detection' "$(yaml_read detection.use_dft_detect)")" \
-            "2" "$(mi 'DFT Binary Path' "$(yaml_read detection.dft_detect_path)")" \
-            "3" "$(mi 'Sample Duration' "$(yaml_read detection.dft_sample_duration)")" \
+        CHOICE=$(whiptail --title "24 h Band Waterfall" --cancel-button "Main Menu" \
+            --menu "Dashboard waterfall, one line per minute\n" $WT_HEIGHT $WT_WIDTH $WT_MENU_HEIGHT \
+            "1" "$(mi 'Enabled' "$(yaml_read $p.enabled)")" \
+            "2" "$(mi 'Archive Days' "$(yaml_read $p.archive_days)")" \
+            "3" "$(mi 'Daily PNG' "$(yaml_read $p.autosave_png)")" \
             "B" "Back" \
             3>&1 1>&2 2>&3) || { RETURN_TO_MAIN=1; break; }
 
         case $CHOICE in
-            1) edit_bool detection.use_dft_detect "DFT Detection" "Enable DFT correlation detection?"; chk || break ;;
-            2) edit_text detection.dft_detect_path "DFT Binary Path" "Enter path to dft_detect binary:"; chk || break ;;
-            3) edit_num  detection.dft_sample_duration "Sample Duration" "Enter IQ sample duration for analysis (seconds):"; chk || break ;;
+            1) edit_bool $p.enabled "Band Waterfall" "Record the 24 h band waterfall?"; chk || break ;;
+            2) edit_num  $p.archive_days "Archive Days" "Days of waterfall files to keep (0 = only today):" 0 365; chk || break ;;
+            3) edit_bool $p.autosave_png "Daily PNG" "Save a PNG of each finished UTC day to data/waterfall?"; chk || break ;;
+            B) break ;;
+        esac
+    done
+}
+
+configure_legacy_scanner() {
+    while true; do
+        CHOICE=$(whiptail --title "Airspy Legacy Scanner" --cancel-button "Main Menu" \
+            --menu "Only used by sdr.airspy.decode_mode legacy\n" $WT_HEIGHT $WT_WIDTH $WT_MENU_HEIGHT \
+            "1" "$(mi 'Scan Threshold' "$(yaml_read detection.scan_threshold)")" \
+            "2" "$(mi 'Scan Interval' "$(yaml_read detection.airspy_scan_interval)")" \
+            "3" "$(mi 'DFT Detection' "$(yaml_read detection.use_dft_detect)")" \
+            "4" "$(mi 'DFT Binary Path' "$(yaml_read detection.dft_detect_path)")" \
+            "B" "Back" \
+            3>&1 1>&2 2>&3) || { RETURN_TO_MAIN=1; break; }
+
+        case $CHOICE in
+            1) edit_num  detection.scan_threshold "Scan Threshold" "Enter Airspy scan threshold (dB above noise):"; chk || break ;;
+            2) edit_num  detection.airspy_scan_interval "Scan Interval" "Enter seconds between scans:" 5 600; chk || break ;;
+            3) edit_bool detection.use_dft_detect "DFT Detection" "Enable DFT correlation detection?"; chk || break ;;
+            4) edit_text detection.dft_detect_path "DFT Binary Path" "Enter path to dft_detect binary:"; chk || break ;;
             B) break ;;
         esac
     done
 }
 
 #==============================================================================
-# Decoders Configuration
+# Decoding Configuration
 #==============================================================================
 
 configure_decoders() {
     while true; do
-        CHOICE=$(whiptail --title "Sonde Types & Decoders" --cancel-button "Main Menu" \
+        CHOICE=$(whiptail --title "Decoding" --cancel-button "Main Menu" \
             --menu "Configure decoder settings\n" $WT_HEIGHT $WT_WIDTH $WT_MENU_HEIGHT \
-            "1" "$(mi 'RS1729 Path' "$(yaml_read decoders.rs1729_path)")" \
-            "2" "$(mi 'Soft Decoding' "$(yaml_read decoders.soft_decode)")" \
-            "3" "$(mi 'Live Signal Metrics' "$(yaml_read decoders.live_signal_metrics)")" \
-            "4" "$(mi 'Startup Timeout' "$(yaml_read decoders.startup_timeout)")" \
-            "5" "$(mi 'Max Idle Time' "$(yaml_read decoders.max_idle_time)")" \
-            "6" "$(mi 'Manual Idle Time' "$(yaml_read decoders.manual_idle_time)")" \
-            "7" "Sonde Types (info)" \
-            "8" "View Current Settings" \
+            "1" "$(mi 'Max Sondes per SDR' "$(yaml_read decoding.max_sondes)")" \
+            "2" "$(mi 'Scan Threshold' "$(yaml_read decoding.scan_threshold_db) dB")" \
+            "3" "$(mi 'Idle Timeout' "$(yaml_read decoding.idle_timeout_s) s")" \
+            "4" "$(mi 'DSP Threads' "$(yaml_read decoding.threads)")" \
+            "5" "$(mi 'RS1729 Path (legacy)' "$(yaml_read decoders.rs1729_path)")" \
+            "6" "$(mi 'Startup Timeout (legacy)' "$(yaml_read decoders.startup_timeout)")" \
+            "7" "$(mi 'Max Idle Time (legacy)' "$(yaml_read decoders.max_idle_time)")" \
+            "8" "Sonde Types (info)" \
             "B" "Back to Main Menu" \
             3>&1 1>&2 2>&3) || { RETURN_TO_MAIN=1; break; }
 
         case $CHOICE in
-            1) edit_text decoders.rs1729_path "RS1729 Path" "Enter path to rs1729 decoder binaries:"; chk || break ;;
-            2) edit_bool decoders.soft_decode "Soft Decoding" "Enable soft-decision decoding?\n(~2 dB more sensitive)"; chk || break ;;
-            3) edit_bool decoders.live_signal_metrics "Live Signal Metrics" "Enable live RSSI/SNR metrics?\n(May stall under CPU load)"; chk || break ;;
-            4) edit_num  decoders.startup_timeout "Startup Timeout" "Enter startup timeout (seconds):"; chk || break ;;
-            5) edit_num  decoders.max_idle_time "Max Idle Time" "Enter max idle time before stopping decoder (seconds):"; chk || break ;;
-            6) edit_num  decoders.manual_idle_time "Manual Idle Time" "Enter manual decoder idle time (seconds):"; chk || break ;;
-            7)
-                show_message "Supported Sonde Types" \
-"Auto-detected sonde types are listed in config.yaml under
-detection.sonde_types:
-
-  RS41, RS92, DFM, M10, M20, iMet, LMS6, MRZ
-
-Edit that list directly to enable/disable types."
-                ;;
+            1) edit_num  decoding.max_sondes "Max Sondes" "Parallel channels per SDR (6 fits a Pi 4 with 2 dongles):" 1 16; chk || break ;;
+            2) edit_num  decoding.scan_threshold_db "Scan Threshold" "dB a carrier must stand above the noise floor:" 3 30; chk || break ;;
+            3) edit_num  decoding.idle_timeout_s "Idle Timeout" "Close a channel this long after its last good frame (seconds):" 10 3600; chk || break ;;
+            4) edit_num  decoding.threads "DSP Threads" "DSP threads per SDR (0 = CPU cores / SDRs):" 0 16; chk || break ;;
+            5) edit_text decoders.rs1729_path "RS1729 Path" "Path to rs1729 decoder binaries (Airspy legacy / KA9Q):"; chk || break ;;
+            6) edit_num  decoders.startup_timeout "Startup Timeout" "Seconds without a first frame before the legacy decoder retunes:"; chk || break ;;
+            7) edit_num  decoders.max_idle_time "Max Idle Time" "Seconds without frames before the legacy decoder returns to scanning:"; chk || break ;;
             8)
-                show_message "Decoder Settings" \
-"RS1729 Path:      $(yaml_read decoders.rs1729_path)
-Soft Decode:      $(yaml_read decoders.soft_decode)
-Live Metrics:     $(yaml_read decoders.live_signal_metrics)
-Startup Timeout:  $(yaml_read decoders.startup_timeout) s
-Max Idle Time:    $(yaml_read decoders.max_idle_time) s
-Manual Idle Time: $(yaml_read decoders.manual_idle_time) s"
+                show_message "Supported Sonde Types" \
+"owxrx (RTL-SDR, Airspy owxrx) decodes:
+  RS41, RS92, DFM-06/09/17 incl. PS-15, M10, M20, iMet-4 (iMet-1)
+
+The list is in config.yaml under detection.sonde_types
+and on the web UI's configuration page."
                 ;;
             B) break ;;
         esac
@@ -1124,7 +1063,6 @@ configure_logging() {
             "2" "$(mi 'Debug Mode' "$(yaml_read logging.debug_mode)")" \
             "3" "$(mi 'MQTT Debug' "$(yaml_read logging.debug_mqtt)")" \
             "4" "$(mi 'Log File Path' "$(yaml_read logging.file)")" \
-            "5" "Log Rotation" \
             "6" "View Current Settings" \
             "B" "Back to Main Menu" \
             3>&1 1>&2 2>&3) || { RETURN_TO_MAIN=1; break; }
@@ -1138,18 +1076,12 @@ configure_logging() {
             2) edit_bool logging.debug_mode "Debug Mode" "Enable debug mode?\n(Show verbose scanner messages)"; chk || break ;;
             3) edit_bool logging.debug_mqtt "MQTT Debug" "Enable MQTT debug logging?"; chk || break ;;
             4) edit_text logging.file "Log File" "Enter log file path:"; chk || break ;;
-            5)
-                edit_num logging.max_size "Max Size" "Enter max log file size (bytes):"; chk || break
-                edit_num logging.backup_count "Backup Count" "Enter number of backup log files:"; chk || break
-                ;;
             6)
                 show_message "Logging Settings" \
 "Log Level:  $(yaml_read logging.log_level)
 Debug Mode: $(yaml_read logging.debug_mode)
 MQTT Debug: $(yaml_read logging.debug_mqtt)
-Log File:   $(yaml_read logging.file)
-Max Size:   $(yaml_read logging.max_size) bytes
-Backups:    $(yaml_read logging.backup_count)"
+Log File:   $(yaml_read logging.file)"
                 ;;
             B) break ;;
         esac
@@ -1165,23 +1097,20 @@ configure_output() {
         CHOICE=$(whiptail --title "Output Configuration" --cancel-button "Main Menu" \
             --menu "Configure data output settings\n" $WT_HEIGHT $WT_WIDTH $WT_MENU_HEIGHT \
             "1" "UDP Output" \
-            "2" "Channelizer Status" \
-            "3" "$(mi 'Update Interval' "$(yaml_read output.update_interval)")" \
+            "2" "Channel Status" \
             "4" "View Current Settings" \
             "B" "Back to Main Menu" \
             3>&1 1>&2 2>&3) || { RETURN_TO_MAIN=1; break; }
 
         case $CHOICE in
             1) configure_udp_output; chk || break ;;
-            2) configure_channelizer_status; chk || break ;;
-            3) edit_num output.update_interval "Update Interval" "Enter telemetry update interval (seconds):"; chk || break ;;
+            2) configure_channel_status; chk || break ;;
             4)
                 show_message "Output Settings" \
 "UDP Enabled:       $(yaml_read output.udp.enabled)
 UDP Host:Port:     $(yaml_read output.udp.host):$(yaml_read output.udp.port)
-Channelizer:       $(yaml_read output.channelizer_status.enabled)
-Channelizer Port:  $(yaml_read output.channelizer_status.port)
-Update Interval:   $(yaml_read output.update_interval) s"
+Channel Status:    $(yaml_read output.channel_status.enabled)
+Status Host:Port:  $(yaml_read output.channel_status.host):$(yaml_read output.channel_status.port)"
                 ;;
             B) break ;;
         esac
@@ -1207,22 +1136,22 @@ configure_udp_output() {
     done
 }
 
-configure_channelizer_status() {
+configure_channel_status() {
     while true; do
-        CHOICE=$(whiptail --title "Channelizer Status" --cancel-button "Main Menu" \
-            --menu "Configure channelizer status output\n" $WT_HEIGHT $WT_WIDTH $WT_MENU_HEIGHT \
-            "1" "$(mi 'Status Enabled' "$(yaml_read output.channelizer_status.enabled)")" \
-            "2" "$(mi 'Host' "$(yaml_read output.channelizer_status.host)")" \
-            "3" "$(mi 'Port' "$(yaml_read output.channelizer_status.port)")" \
-            "4" "$(mi 'Update Interval' "$(yaml_read output.channelizer_status.update_interval)")" \
+        CHOICE=$(whiptail --title "Channel Status" --cancel-button "Main Menu" \
+            --menu "Active channels as UDP JSON (nc -luk 5675)\n" $WT_HEIGHT $WT_WIDTH $WT_MENU_HEIGHT \
+            "1" "$(mi 'Status Enabled' "$(yaml_read output.channel_status.enabled)")" \
+            "2" "$(mi 'Host' "$(yaml_read output.channel_status.host)")" \
+            "3" "$(mi 'Port' "$(yaml_read output.channel_status.port)")" \
+            "4" "$(mi 'Update Interval' "$(yaml_read output.channel_status.update_interval)")" \
             "B" "Back" \
             3>&1 1>&2 2>&3) || { RETURN_TO_MAIN=1; break; }
 
         case $CHOICE in
-            1) edit_bool output.channelizer_status.enabled "Channelizer Status" "Enable channelizer status output?"; chk || break ;;
-            2) edit_text output.channelizer_status.host "Host" "Enter status output host:"; chk || break ;;
-            3) edit_num  output.channelizer_status.port "Port" "Enter status output port:"; chk || break ;;
-            4) edit_num  output.channelizer_status.update_interval "Update Interval" "Enter status update interval (seconds):"; chk || break ;;
+            1) edit_bool output.channel_status.enabled "Channel Status" "Enable channel status output?"; chk || break ;;
+            2) edit_text output.channel_status.host "Host" "Enter status output host:"; chk || break ;;
+            3) edit_num  output.channel_status.port "Port" "Enter status output port:"; chk || break ;;
+            4) edit_num  output.channel_status.update_interval "Update Interval" "Enter status update interval (seconds):"; chk || break ;;
             B) break ;;
         esac
     done
@@ -1544,8 +1473,8 @@ main_menu() {
             --menu "Configure OpenWXSDR settings\n" $WT_HEIGHT $WT_WIDTH 13 \
             "1" "Station Configuration" \
             "2" "SDR Configuration" \
-            "3" "Detection & Receivers" \
-            "4" "Sonde Types & Decoders" \
+            "3" "Detection & Band Sweep" \
+            "4" "Decoding" \
             "5" "Web UI & Map" \
             "6" "Logging Configuration" \
             "7" "Output Configuration" \
