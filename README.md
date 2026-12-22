@@ -1,8 +1,32 @@
-# OpenWX SDR - Radiosonde Gateway
+About
+===============
+
+Development of OpenWXSDR started in April 2026 on base of the rs1729 decoders. With V2.0 we switched to codebase from OpenWXTTGO, based on rdzTTGO from Hans Reiser, DL9RDZ - [https://github.com/DL9RDZ/](https://github.com/dl9rdz/rdz_ttgo_sonde)
+
+Since V1.0.42 this software is being developed with AI assistence, test and validation is done with beta testers running gateways in the field on different platforms with real radiosondes. 
+
+The webflasher and download for all OpenWX tools is available here: https://flash.openwx.de/
+
+<img width="1210" height="843" alt="grafik" src="https://github.com/user-attachments/assets/ba734af5-35f8-4242-a665-1411566d5a1c" />
+
+
+
+# OpenWX <img src="https://cdn.jsdelivr.net/npm/bootstrap-icons/icons/radar.svg" width="24"> SDR - Streamlined Radiosonde Decoder
+
+A lightweight, efficient radiosonde decoder for Raspberry Pi and X86_64 gateways, designed to work with RTL-SDR, Airspy and KA9Q radio receivers. 
 
 OpenWXSDR receives and decodes weather radiosondes with RTL-SDR and Airspy
 receivers and uploads the telemetry to OpenWX.de and SondeHub. It runs on
 Raspberry Pi and x86_64 Linux gateways, on Windows 64-bit and on Android.
+
+<img width="192" height="108" alt="grafik" src="https://github.com/user-attachments/assets/c264d849-a838-4218-a29f-e4f94d73395d" />
+
+<img width="86" height="108" alt="grafik" src="https://github.com/user-attachments/assets/fbf1104a-8cb1-4d4b-98e9-8495f46a527d" />
+
+<img width="100" height="100" alt="grafik" src="https://github.com/user-attachments/assets/0c84f1c1-93c1-40d9-ab40-84ad738e023a" />
+
+<img width="97" height="112" alt="grafik" src="https://github.com/user-attachments/assets/3bce39f6-1ba7-423f-baf2-74f1eca3f827" />
+
 
 **Current version: 2.0.18.009 (December 5, 2026)**
 
